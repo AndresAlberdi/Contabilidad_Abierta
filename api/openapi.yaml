@@ -1,0 +1,490 @@
+openapi: 3.1.0
+info:
+  title: Contabilidad Abierta API
+  version: 0.1.0
+  description: >
+    API multiempresa del sistema contable abierto (NIIF + Bolivia),
+    complementario a Gobernanza_Contable.
+  license:
+    name: Apache-2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0
+
+servers:
+  - url: http://localhost:8080
+    description: Desarrollo local
+
+security:
+  - BearerAuth: []
+
+paths:
+  /salud:
+    get:
+      summary: Estado de salud del servicio
+      security: []
+      responses:
+        '200':
+          description: Servicio operativo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [estado, version]
+                properties:
+                  estado:
+                    type: string
+                    enum: [ok]
+                  version:
+                    type: string
+
+  /v1/plan-cuentas:
+    get:
+      summary: Listar cuentas del plan de cuentas de la empresa activa
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+      responses:
+        '200':
+          description: Plan de cuentas
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Cuenta'
+    post:
+      summary: Crear cuenta contable
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NuevaCuenta'
+      responses:
+        '201':
+          description: Cuenta creada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cuenta'
+
+  /v1/periodos:
+    get:
+      summary: Listar períodos contables
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+      responses:
+        '200':
+          description: Lista de períodos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PeriodoContable'
+
+  /v1/periodos/{periodoId}/cerrar:
+    post:
+      summary: Cerrar un período contable (bloquea nuevos asientos)
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: periodoId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Período cerrado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeriodoContable'
+
+  /v1/asientos:
+    get:
+      summary: Listar asientos del Libro Diario
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: desde
+          in: query
+          schema:
+            type: string
+            format: date
+        - name: hasta
+          in: query
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Lista de asientos
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Asiento'
+    post:
+      summary: Crear y opcionalmente confirmar un asiento de partida doble
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NuevoAsiento'
+      responses:
+        '201':
+          description: Asiento creado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Asiento'
+
+  /v1/asientos/{asientoId}/reversion:
+    post:
+      summary: Emitir contraasiento de reversión para un asiento confirmado
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: asientoId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fecha_contable, glosa]
+              properties:
+                fecha_contable:
+                  type: string
+                  format: date
+                glosa:
+                  type: string
+      responses:
+        '201':
+          description: Contraasiento confirmado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Asiento'
+
+  /v1/integracion/gobernanza/lotes:
+    post:
+      summary: Ingerir de forma idempotente registros unificados desde Gobernanza_Contable
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoteGobernanza'
+      responses:
+        '201':
+          description: Lote procesado (asientos creados o ya existentes por idempotencia)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lote_id, procesados, omitidos_idempotentes]
+                properties:
+                  lote_id:
+                    type: string
+                    format: uuid
+                  procesados:
+                    type: integer
+                  omitidos_idempotentes:
+                    type: integer
+
+  /v1/reportes/sumas-saldos:
+    get:
+      summary: Balance de Comprobación de Sumas y Saldos
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: desde
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: hasta
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Sumas y saldos
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  moneda:
+                    type: string
+                  filas:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        cuenta_codigo:
+                          type: string
+                        cuenta_nombre:
+                          type: string
+                        suma_debe:
+                          type: string
+                        suma_haber:
+                          type: string
+                        saldo_deudor:
+                          type: string
+                        saldo_acreedor:
+                          type: string
+
+  /v1/reportes/balance-general:
+    get:
+      summary: Balance General (NIIF / CTNAC) a una fecha de corte
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: fecha_corte
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Balance General estructurado
+
+  /v1/reportes/estado-resultados:
+    get:
+      summary: Estado de Resultados (NIIF / CTNAC) para un rango de fechas
+      parameters:
+        - $ref: '#/components/parameters/EmpresaIdHeader'
+        - name: desde
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+        - name: hasta
+          in: query
+          required: true
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Estado de Resultados estructurado
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    EmpresaIdHeader:
+      name: X-Empresa-Id
+      in: header
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  schemas:
+    Cuenta:
+      type: object
+      required: [id, codigo, nombre, nivel, naturaleza, saldo_normal, imputable, clasificacion_eeff, activa]
+      properties:
+        id:
+          type: string
+          format: uuid
+        codigo:
+          type: string
+        padre_id:
+          type: [string, 'null']
+          format: uuid
+        nombre:
+          type: string
+        nivel:
+          type: integer
+        naturaleza:
+          type: string
+          enum: [activo, pasivo, patrimonio, ingreso, costo, gasto, orden_deudora, orden_acreedora]
+        saldo_normal:
+          type: string
+          enum: [deudor, acreedor]
+        imputable:
+          type: boolean
+        clasificacion_eeff:
+          type: string
+        activa:
+          type: boolean
+
+    NuevaCuenta:
+      type: object
+      required: [codigo, nombre, nivel, naturaleza, saldo_normal, imputable, clasificacion_eeff]
+      properties:
+        codigo:
+          type: string
+        padre_id:
+          type: [string, 'null']
+          format: uuid
+        nombre:
+          type: string
+        nivel:
+          type: integer
+        naturaleza:
+          type: string
+          enum: [activo, pasivo, patrimonio, ingreso, costo, gasto, orden_deudora, orden_acreedora]
+        saldo_normal:
+          type: string
+          enum: [deudor, acreedor]
+        imputable:
+          type: boolean
+        clasificacion_eeff:
+          type: string
+
+    PeriodoContable:
+      type: object
+      required: [id, gestion, mes, fecha_inicio, fecha_fin, estado]
+      properties:
+        id:
+          type: string
+          format: uuid
+        gestion:
+          type: integer
+        mes:
+          type: integer
+        fecha_inicio:
+          type: string
+          format: date
+        fecha_fin:
+          type: string
+          format: date
+        estado:
+          type: string
+          enum: [abierto, en_cierre, cerrado]
+
+    AsientoLinea:
+      type: object
+      required: [cuenta_id, debe_funcional, haber_funcional]
+      properties:
+        cuenta_id:
+          type: string
+          format: uuid
+        centro_costo_id:
+          type: [string, 'null']
+          format: uuid
+        descripcion:
+          type: string
+        debe_funcional:
+          type: string
+          description: Importe decimal exacto como cadena
+        haber_funcional:
+          type: string
+          description: Importe decimal exacto como cadena
+
+    NuevoAsiento:
+      type: object
+      required: [periodo_id, tipo, fecha_contable, glosa, lineas]
+      properties:
+        periodo_id:
+          type: string
+          format: uuid
+        tipo:
+          type: string
+          enum: [diario, ingreso, egreso, traspaso, apertura, ajuste, cierre]
+        fecha_contable:
+          type: string
+          format: date
+        glosa:
+          type: string
+        moneda_transaccion:
+          type: string
+          default: BOB
+        tipo_cambio:
+          type: string
+          default: '1'
+        confirmar:
+          type: boolean
+          default: false
+        lineas:
+          type: array
+          minItems: 2
+          items:
+            $ref: '#/components/schemas/AsientoLinea'
+
+    Asiento:
+      allOf:
+        - $ref: '#/components/schemas/NuevoAsiento'
+        - type: object
+          required: [id, estado]
+          properties:
+            id:
+              type: string
+              format: uuid
+            numero_correlativo:
+              type: [integer, 'null']
+            estado:
+              type: string
+              enum: [borrador, confirmado, revertido]
+            origen_sistema:
+              type: [string, 'null']
+            origen_registro_id:
+              type: [string, 'null']
+            origen_instancia_id:
+              type: [string, 'null']
+            origen_huella_cierre:
+              type: [string, 'null']
+
+    LoteGobernanza:
+      type: object
+      required: [referencia_lote, registros]
+      properties:
+        referencia_lote:
+          type: string
+        registros:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [origen_registro_id, origen_instancia_id, origen_huella_cierre, fecha_contable, glosa, lineas]
+            properties:
+              origen_registro_id:
+                type: string
+              origen_instancia_id:
+                type: string
+              origen_huella_cierre:
+                type: string
+                pattern: '^[0-9a-f]{64}$'
+              fecha_contable:
+                type: string
+                format: date
+              glosa:
+                type: string
+              lineas:
+                type: array
+                minItems: 2
+                items:
+                  type: object
+                  required: [cuenta_codigo, debe_funcional, haber_funcional]
+                  properties:
+                    cuenta_codigo:
+                      type: string
+                    descripcion:
+                      type: string
+                    debe_funcional:
+                      type: string
+                    haber_funcional:
+                      type: string

@@ -1,0 +1,16 @@
+{
+  "name": "contabilidad-abierta",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Sistema contable modular abierto, multiempresa y Always Free (NIIF + Bolivia), complemento de Gobernanza Contable.",
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@11.28.13",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "verificar": "echo 'Fase 0: paquetes de código se inicializan en Fase 1'",
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down -v"
+  }
+}

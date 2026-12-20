@@ -1,0 +1,1180 @@
+# =============================================================================
+# _reusable-security.yml — Fase 2 "seguridad-estatica" (workflow reutilizable)
+# Versión: 2.21 | Fecha: 2026-12-19
+# -----------------------------------------------------------------------------
+# Propósito: concentrar en un solo lugar todas las comprobaciones de seguridad
+# estática que corren en TODOS los modos (A público, B privado con licencias,
+# B0 privado sin licencias). Usa únicamente herramientas OSS, por lo que el
+# resultado no cambia al cambiar la visibilidad del repositorio (regla de
+# paridad del estándar).
+#
+# Cómo se invoca (desde ci-*.yml del proyecto):
+#   seguridad-estatica:
+#     uses: ./.github/workflows/_reusable-security.yml
+#     with: { ruta: ., stack: auto, subir_sarif: <bool>, ref: <tag o vacío> }
+#     secrets:
+#       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+#
+# No use `secrets: inherit`: pasaría al reusable todos los secretos del caller,
+# incluidos los de despliegue, que ningún escáner necesita (mínimo privilegio;
+# semgrep yaml.github-actions.security.secrets-inherit lo reporta como HIGH).
+#
+# Jobs: preparar → secretos | escaneres | snyk (escaneres reúne SAST, IaC, workflows y SCA, un paso por herramienta; el resumen es su último paso)
+# Bloquea el pipeline cuando encuentra hallazgos de severidad >= bloquear_en.
+#
+# Excepciones (D5): la ÚNICA fuente es `seguridad.excepciones[]` del manifiesto
+# `.devsecops.yml`. El job `preparar` la lee, descarta las vencidas y genera en
+# runtime (nunca se versionan) los archivos de ignorado por herramienta:
+#   .trivyignore.yaml (Trivy fs/config), .gitleaksignore (Gitleaks),
+#   lista --skip-check (Checkov), --exclude-rule (Semgrep), --ignore-vuln
+#   (pip-audit). Los jobs posteriores los reciben por outputs y artifact.
+# =============================================================================
+name: Seguridad estática (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      ruta:
+        description: Directorio del componente a analizar (monorepo permitido)
+        type: string
+        default: '.'
+      stack:
+        description: node | python | docker | terraform | auto
+        type: string
+        default: 'auto'
+      bloquear_en:
+        description: Severidades que bloquean (lista separada por comas)
+        type: string
+        default: 'CRITICAL,HIGH'
+      subir_sarif:
+        description: >-
+          true = subir SARIF a Code Scanning (requiere repo público o GHAS);
+          false = guardar SARIF como artifact
+        type: boolean
+        default: false
+      ref:
+        description: >-
+          Ref a analizar (el caller pasa inputs.tag en workflow_dispatch);
+          vacío = ref del evento
+        type: string
+        default: ''
+      trivy_tf_vars:
+        description: >-
+          Rutas de tfvars para Trivy config, relativas a la raíz del repositorio
+          y separadas por comas; vacío deja el comportamiento actual (sin tfvars)
+        type: string
+        default: ''
+      solo_docs:
+        description: >-
+          true = el PR solo cambia documentación (*.md, docs/**; lo calcula preparar del ci-*.yml).
+          Salta escaneres y snyk solo en pull_request; preparar y Gitleaks corren siempre
+        type: boolean
+        default: false
+    secrets:
+      GITLEAKS_LICENSE:
+        description: Obsoleto desde 2.13; ya no se usa (Gitleaks corre como binario MIT verificado)
+        required: false
+      SNYK_TOKEN:
+        description: Token de Snyk (opcional; activa el job snyk)
+        required: false
+
+# Permisos mínimos a nivel de workflow. Cada job eleva solo lo que necesita.
+# Nota: en un workflow reutilizable los permisos efectivos nunca superan los
+# que el caller concede al job que lo invoca.
+permissions:
+  contents: read
+
+env:
+  REF: ${{ inputs.ref || github.sha }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # preparar: detecta el stack, qué escáneres aplican y genera los archivos de
+  # excepciones vigentes desde .devsecops.yml. Publica outputs para que los
+  # demás jobs decidan con `if:` (los secretos no están disponibles en
+  # `jobs.<id>.if`, por eso la disponibilidad de Snyk se calcula aquí).
+  # ---------------------------------------------------------------------------
+  preparar:
+    name: Detectar stack y excepciones
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      stack: ${{ steps.detectar.outputs.stack }}
+      hay_node: ${{ steps.detectar.outputs.hay_node }}
+      hay_python: ${{ steps.detectar.outputs.hay_python }}
+      hay_iac: ${{ steps.detectar.outputs.hay_iac }}
+      snyk_disponible: ${{ steps.snyk.outputs.disponible }}
+      config_semgrep: ${{ steps.detectar.outputs.config_semgrep }}
+      # Excepciones vigentes (D5): listas listas para pasar a cada herramienta
+      checkov_skip: ${{ steps.excepciones.outputs.checkov_skip }}
+      semgrep_exclude: ${{ steps.excepciones.outputs.semgrep_exclude }}
+      pip_ignore: ${{ steps.excepciones.outputs.pip_ignore }}
+      npm_audit_ignore: ${{ steps.excepciones.outputs.npm_audit_ignore }}
+      hay_excepciones: ${{ steps.excepciones.outputs.hay_excepciones }}
+      # Identifican al componente dentro del run (ver el paso de excepciones).
+      slug: ${{ steps.excepciones.outputs.slug }}
+      sufijo_sarif: ${{ steps.excepciones.outputs.sufijo_sarif }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Detectar stack y archivos de IaC
+        id: detectar
+        shell: bash
+        working-directory: ${{ inputs.ruta }}
+        env:
+          STACK_ENTRADA: ${{ inputs.stack }}
+        run: |
+          set -euo pipefail
+          hay_node=false; hay_python=false; hay_iac=false
+          [[ -f package.json ]] && hay_node=true
+          { [[ -f pyproject.toml ]] || [[ -f requirements.txt ]]; } && hay_python=true
+          # IaC: Terraform, Dockerfile o manifiestos Kubernetes en cualquier nivel.
+          # -print -quit y no `find | grep -q .`: con pipefail, grep sale en la
+          # primera línea, find recibe SIGPIPE si le queda salida y el `if` da
+          # falso (medido: con 2000 .tf, 20 de 20 veces; el job iac se saltaba
+          # sin aviso). Lo prueba pruebas-workflows/deteccion_iac.py.
+          if [[ -n "$(find . -not -path '*/node_modules/*' \
+               \( -name '*.tf' -o -name 'Dockerfile*' -o -path '*/k8s/*.y*ml' \) -print -quit)" ]]; then
+            hay_iac=true
+          fi
+          stack="$STACK_ENTRADA"
+          if [[ "$stack" == "auto" ]]; then
+            if   $hay_node;   then stack=node
+            elif $hay_python; then stack=python
+            elif [[ -f Dockerfile ]]; then stack=docker
+            elif [[ -n "$(find . -name '*.tf' -print -quit)" ]]; then stack=terraform
+            else stack=desconocido; fi
+          fi
+          # Reglas propias de Semgrep (bootstrap-repo.sh las copia a .github/)
+          config_semgrep=""
+          [[ -f "$GITHUB_WORKSPACE/.github/semgrep.yml" ]] && config_semgrep="--config .github/semgrep.yml"
+          {
+            echo "stack=$stack"
+            echo "hay_node=$hay_node"
+            echo "hay_python=$hay_python"
+            echo "hay_iac=$hay_iac"
+            echo "config_semgrep=$config_semgrep"
+          } >> "$GITHUB_OUTPUT"
+          echo "Stack detectado: $stack (node=$hay_node python=$hay_python iac=$hay_iac)"
+
+      # Valida .devsecops.yml contra el esquema ANTES de leerlo. Un manifiesto
+      # inválido se detectaba recién al fallar algo aguas abajo, o no se
+      # detectaba nunca: nada lo validaba, ni aquí ni en security-local.sh.
+      # Casos reales que esto atrapa: una fecha sin comillas (YAML la convierte
+      # en date y el esquema exige string), una `herramienta` fuera del enum y
+      # una vigencia por encima del máximo que fija la política.
+      # La comprobación NO vive aquí: está en .github/scripts/validar-manifiesto.py
+      # (copiado por bootstrap-repo.sh desde 02-pipelines/scripts/), que es el
+      # mismo archivo que ejecuta security-local.sh. Escrita dentro de este YAML
+      # obligaba a mantener una segunda copia en el script local, y dos copias
+      # divergen en cuanto alguien toca una.
+      # Pruebas: 02-pipelines/pruebas-workflows/validacion_manifiesto.py
+      - name: Validar .devsecops.yml contra el esquema
+        id: manifiesto
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f .devsecops.yml ]]; then
+            echo "Sin .devsecops.yml: nada que validar (el manifiesto es opcional)."
+            exit 0
+          fi
+          # Hay manifiesto y falta el validador: se bloquea, no se avisa. El
+          # manifiesto existe, así que la validación CORRESPONDE, y saltarla
+          # deja pasar lo que este control atrapa (NovuChat, 2026-09-13: dos
+          # fechas sin comillas que habrían dejado sin escáneres al job).
+          # Un aviso aquí lo convertiría en un control que no corre y no se
+          # nota: el repositorio quedaría verde sin validar nada. Si falta, es
+          # que se actualizó el workflow sin copiar el script.
+          if [[ ! -f .github/scripts/validar-manifiesto.py ]]; then
+            echo "::error file=.devsecops.yml::Hay .devsecops.yml pero falta .github/scripts/validar-manifiesto.py, así que el manifiesto no se puede validar. Ejecute bootstrap-repo.sh para copiarlo (o bórrelo del repositorio si ya no usa el manifiesto)."
+            exit 1
+          fi
+          # jsonschema y PyYAML van fijados con hashes (--require-hashes), por el
+          # mismo motivo que las acciones se fijan por SHA: una versión mutable
+          # permite que un tercero sustituya el artefacto entre la verificación y
+          # el uso, y aquí pesa más porque este paquete se ejecuta DENTRO del
+          # workflow de seguridad. Se instalan en un venv propio: los pasos
+          # siguientes usan el python3 del sistema. Para actualizarlos, ver
+          # README de 02-pipelines, sección 8.1.
+          req=.github/herramientas-python/validar-manifiesto.txt
+          if [[ ! -f "$req" ]]; then
+            echo "::error file=.devsecops.yml::Hay .devsecops.yml pero falta .github/herramientas-python/validar-manifiesto.txt (jsonschema y PyYAML fijados con hashes), así que el manifiesto no se puede validar. Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+            exit 1
+          fi
+          venv="${RUNNER_TEMP:-$(mktemp -d)}/herramientas/validar-manifiesto"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"
+          rc=0
+          "$venv/bin/python" .github/scripts/validar-manifiesto.py --formato github || rc=$?
+          # 2 = no se pudo validar (falta el esquema o una dependencia): el
+          # script ya emitió el ::warning:: y no bloquea, como antes de extraerlo.
+          if [[ $rc -eq 2 ]]; then
+            exit 0
+          fi
+          exit $rc
+
+      # B0 (privado sin CodeQL ni secret scanning) es transitorio: 30 días,
+      # con fallo a los 45 (03-ambientes-modos-y-aprobaciones.md §5.1). Hasta
+      # ahora solo lo comprobaba ci-multicloud.yml, así que un repositorio con
+      # cualquier otro ci-* podía quedarse en B0 indefinidamente sin aviso. Se
+      # comprueba aquí porque todos los ci-* llaman a este reusable, y en un
+      # paso propio porque el anterior termina antes si falta el esquema.
+      # `produccion: false` exime: es el único B0 permanente que admite §5.1.
+      # Pruebas: 02-pipelines/pruebas-workflows/fecha_modo.py.
+      - name: Límite del Modo B0 (fecha_modo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime as dt, pathlib, sys, yaml
+
+          if not pathlib.Path(".devsecops.yml").is_file():
+              sys.exit(0)   # sin manifiesto no hay modo declarado
+          with open(".devsecops.yml", encoding="utf-8") as f:
+              m = yaml.safe_load(f) or {}
+          if m.get("modo") != "B0":
+              sys.exit(0)
+          # Solo el booleano exime: un "false" entrecomillado lo rechaza el
+          # esquema, y aquí no debe bastar para saltarse el límite.
+          if m.get("produccion") is False:
+              print("Modo B0 permanente (produccion: false): sin límite de días (§5.1).")
+              sys.exit(0)
+
+          def fallar(mensaje):
+              print(f"::error file=.devsecops.yml::{mensaje}")
+              sys.exit(1)
+
+          fecha = m.get("fecha_modo")
+          if fecha is None or fecha == "":
+              fallar("modo B0 exige fecha_modo (fecha de entrada al modo, AAAA-MM-DD), "
+                     "salvo que el repositorio declare produccion: false.")
+          # Sin comillas YAML entrega un date; con comillas, un str. El esquema
+          # no comprueba `format: date`, así que un texto cualquiera llega aquí.
+          if isinstance(fecha, dt.datetime):
+              fecha = fecha.date()
+          elif not isinstance(fecha, dt.date):
+              try:
+                  fecha = dt.date.fromisoformat(str(fecha).strip())
+              except ValueError:
+                  fallar(f"fecha_modo '{fecha}' no es una fecha AAAA-MM-DD.")
+          dias = (dt.date.today() - fecha).days
+          # Un día de margen: el runner usa UTC y bootstrap-repo.sh, la fecha
+          # local. Más allá de eso, una fecha futura solo sirve para estirar el plazo.
+          if dias < -1:
+              fallar(f"fecha_modo {fecha} está en el futuro; debe ser la fecha real de entrada en B0.")
+          if dias >= 45:
+              fallar(f"Modo B0 lleva {dias} días (máximo 45): migre a Modo B o vuelva a público (§5.1).")
+          if dias >= 30:
+              print(f"::warning file=.devsecops.yml::Modo B0 lleva {dias} días (límite 30); "
+                    "planifique la salida: a los 45 este paso falla.")
+          else:
+              print(f"Modo B0: {max(dias, 0)} de 30 días (desde {fecha}).")
+          PY
+
+      # Lee seguridad.excepciones[] del manifiesto (si existe). Solo las
+      # excepciones VIGENTES (vence >= hoy) y aplicables al componente (campo
+      # `componente` vacío o igual al componente cuya `ruta` es inputs.ruta)
+      # se convierten en archivos/listas de ignorado. Las vencidas se descartan
+      # con aviso: el hallazgo vuelve a bloquear hasta renovarla en el PR.
+      - name: Generar excepciones vigentes desde .devsecops.yml
+        id: excepciones
+        shell: bash
+        env:
+          RUTA: ${{ inputs.ruta }}
+        run: |
+          set -euo pipefail
+          mkdir -p excepciones-generadas
+          python3 - <<'PY'
+          import datetime as dt, hashlib, os, pathlib, re, yaml
+          hoy = dt.date.today()
+          ruta = os.path.normpath(os.environ["RUTA"])
+          m = {}
+          if pathlib.Path(".devsecops.yml").is_file():
+              with open(".devsecops.yml", encoding="utf-8") as f:
+                  m = yaml.safe_load(f) or {}
+          nombre = None
+          for c in m.get("componentes", []) or []:
+              if os.path.normpath(c.get("ruta", "./")) == ruta:
+                  nombre = c.get("nombre")
+          vigentes, trivy_vuln, trivy_misc, gitleaks = [], [], [], []
+          checkov, semgrep, pip, npm_audit = [], [], [], []
+          for e in (m.get("seguridad", {}) or {}).get("excepciones", []) or []:
+              if e.get("componente") and e["componente"] != nombre:
+                  continue
+              vence = e.get("vence")
+              if not isinstance(vence, dt.date):
+                  vence = dt.date.fromisoformat(str(vence))
+              if vence < hoy:
+                  print(f"::warning::Excepción vencida descartada: {e['id']} ({e['herramienta']}, venció {vence})")
+                  continue
+              vigentes.append(e)
+              h, i = e["herramienta"], str(e["id"])
+              if h == "trivy":
+                  destino = trivy_vuln if i.upper().startswith(("CVE-", "GHSA-")) else trivy_misc
+                  destino.append(f'  - id: {i}\n    statement: "{e["justificacion"]} (aprobó {e["aprobado_por"]})"\n    expired_at: {vence}')
+              elif h == "checkov":
+                  checkov.append(i)
+              elif h == "semgrep":
+                  semgrep.append(f"--exclude-rule {i}")
+              elif h == "pip-audit":
+                  pip.append(f"--ignore-vuln {i}")
+              elif h == "npm-audit":
+                  # Solo IDs: el paso de pnpm audit los compara con el JSON.
+                  # Nunca como `pnpm audit --ignore`, que escribe configuración.
+                  npm_audit.append(i)
+              elif h == "gitleaks":
+                  # El comentario va en su PROPIA línea: gitleaks compara la
+                  # línea completa contra la huella, así que un comentario al
+                  # final impide que la excepción coincida jamás.
+                  gitleaks.append(f"# vence {vence}: {e['justificacion']}")
+                  gitleaks.append(i)
+          d = pathlib.Path("excepciones-generadas")
+          (d / "trivyignore.yaml").write_text(
+              "# Generado por _reusable-security.yml desde .devsecops.yml. NO editar ni versionar.\n"
+              + "vulnerabilities:\n" + ("\n".join(trivy_vuln) + "\n" if trivy_vuln else "  []\n")
+              + "misconfigurations:\n" + ("\n".join(trivy_misc) + "\n" if trivy_misc else "  []\n"), encoding="utf-8")
+          (d / "gitleaksignore").write_text(
+              "# Generado desde .devsecops.yml (fingerprints commit:archivo:regla:linea). NO versionar.\n"
+              + "".join(l + "\n" for l in gitleaks), encoding="utf-8")
+          # Identificador del componente dentro del run. ci-multicloud.yml llama a
+          # este reusable en una matriz, un job por componente, y sin él todo lo
+          # que se sube se llamaba igual en todos: el artifact de excepciones (con
+          # overwrite, un componente podía descargar las de otro), los SARIF de B0
+          # (upload-artifact falla ante un nombre repetido) y la categoría de Code
+          # Scanning (un análisis reemplazaba al del otro componente).
+          # Parte legible más hash de la ruta normalizada: "apps/web" y "apps-web"
+          # no chocan. La raíz conserva la categoría sin sufijo, para no cortar la
+          # historia de Code Scanning de los repositorios de un solo componente.
+          # Pruebas: 02-pipelines/pruebas-workflows/artefactos_matriz.py
+          legible = re.sub(r"[^A-Za-z0-9]+", "-", ruta).strip("-") or "raiz"
+          slug = f"{legible}-{hashlib.sha256(ruta.encode()).hexdigest()[:8]}"
+          sufijo_sarif = "" if ruta == "." else f"-{slug}"
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"slug={slug}\n")
+              out.write(f"sufijo_sarif={sufijo_sarif}\n")
+              out.write(f"checkov_skip={','.join(checkov)}\n")
+              out.write(f"semgrep_exclude={' '.join(semgrep)}\n")
+              out.write(f"pip_ignore={' '.join(pip)}\n")
+              out.write(f"npm_audit_ignore={' '.join(npm_audit)}\n")
+              out.write(f"hay_excepciones={'true' if vigentes else 'false'}\n")
+          print(f"Excepciones vigentes aplicables: {len(vigentes)} (componente: {nombre or 'sin manifiesto'})")
+          for e in vigentes:
+              print(f"  {e['herramienta']:10} {e['id']} vence {e['vence']} — {e['justificacion']}")
+          PY
+
+      # Los archivos generados viajan a los demás jobs como artifact (los
+      # outputs tienen límite de tamaño y no admiten archivos). Uno por
+      # componente: el nombre lleva su `slug`.
+      - name: Publicar archivos de excepciones generados
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: excepciones-generadas-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.excepciones.outputs.slug }}
+          path: excepciones-generadas/
+          retention-days: 1
+          overwrite: true
+
+      - name: Comprobar si existe SNYK_TOKEN
+        id: snyk
+        shell: bash
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          if [[ -n "${SNYK_TOKEN:-}" ]]; then
+            echo "disponible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "disponible=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------------------------------------------------------------------------
+  # secretos: Gitleaks sobre TODO el historial (fetch-depth: 0). Es el
+  # equivalente OSS de "secret scanning" de GitHub y corre en todos los modos.
+  # Config: .github/gitleaks.toml (misma que pre-commit y security-local.sh).
+  # Corre como BINARIO oficial (licencia MIT) con SHA-256 verificado antes de
+  # extraerlo. Se retiró gitleaks/gitleaks-action: su licencia es comercial y en
+  # repositorios de organización exige GITLEAKS_LICENSE. Sin esa acción tampoco
+  # hace falta `pull-requests: read` (la acción listaba los commits del PR).
+  # El resultado va al Step Summary (solo cantidad, sin valores) y al artifact.
+  # ---------------------------------------------------------------------------
+  secretos:
+    name: Secretos (Gitleaks)
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout con historial completo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+          fetch-depth: 0
+
+      - name: Descargar excepciones generadas (.gitleaksignore)
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: excepciones-generadas-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.preparar.outputs.slug }}
+          path: excepciones-generadas
+
+      - name: Aplicar .gitleaksignore generado
+        run: cp excepciones-generadas/gitleaksignore .gitleaksignore
+
+      - name: Gitleaks (binario verificado)
+        env:
+          # Mismo valor que GITLEAKS_VERSION de 03-scripts/security-local.sh (lo comprueba
+          # pruebas-workflows/gitleaks_docs.py). La 8.24.3 ignoraba la sección global
+          # [[allowlists]] de gitleaks.toml; los tres motores tienen que ser el mismo.
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_URL: https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          # Oficial: gitleaks_8.30.1_checksums.txt de la release v8.30.1 (2026-11-29).
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" "$GITLEAKS_URL"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks-bin"
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP/gitleaks-bin" gitleaks
+          # .gitleaksignore se lee de la raíz del repositorio (--gitleaks-ignore-path por defecto «.»).
+          rc=0
+          "$RUNNER_TEMP/gitleaks-bin/gitleaks" git --config .github/gitleaks.toml --redact \
+            --exit-code 1 --report-format sarif --report-path gitleaks.sarif \
+            --log-opts="--all" --no-banner || rc=$?
+          n="$(python3 -c 'import json,sys; d=json.load(open("gitleaks.sarif")); print(sum(len(r.get("results") or []) for r in d.get("runs", [])))' 2>/dev/null || echo "?")"
+          {
+            echo "### Secretos (Gitleaks ${GITLEAKS_VERSION})"
+            echo "Hallazgos: ${n} (valores ocultos con --redact; detalle en el artifact gitleaks-sarif)."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Subir resultado de Gitleaks
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gitleaks-sarif-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.preparar.outputs.slug }}
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # escaneres: SAST, IaC, workflows y SCA en UN solo job, un paso por herramienta
+  # (veredicto del 2026-12-10, B1). Hasta la 2.18 eran cuatro jobs (sast, sca,
+  # iac, workflows) más `resumen`: cada uno pagaba su arranque, su checkout y su
+  # redondeo al minuto. Ninguna herramienta, categoría SARIF ni bloqueo cambia.
+  # - Un fallo no oculta a los demás: todo paso posterior al checkout lleva
+  #   `!cancelled()` (o `always()`), sin `continue-on-error`; el fallo de
+  #   cualquier escáner deja el job en failure por sí solo. `!cancelled()` y no
+  #   `always()` para no seguir escaneando una corrida cancelada.
+  # - Semgrep corre con `docker run` sobre la misma imagen fijada y no con
+  #   `container:`, que arrastraría todos los pasos a esa imagen (donde
+  #   setup-python y setup-node no sirven). Va primero, antes de bajar las
+  #   excepciones: Semgrep también analiza archivos no versionados y así ve el
+  #   mismo árbol que antes.
+  # - «Instalar Checkov» usa el python3 del sistema: va antes de setup-python.
+  # - El último paso, «Resumen de seguridad», reemplaza al job `resumen`.
+  # `security-events: write` es necesario solo cuando subir_sarif = true; los
+  # permisos de un job no pueden condicionarse por input, así que se declara
+  # siempre (el caller lo acota en Modo B0 si lo desea).
+  # Con solo_docs = true en un pull_request el job se salta (B2).
+  # ---------------------------------------------------------------------------
+  escaneres:
+    name: Escáneres de código (Semgrep, Trivy, auditoría nativa, Checkov)
+    needs: preparar
+    if: ${{ !(inputs.solo_docs && github.event_name == 'pull_request') }}
+    runs-on: ubuntu-latest
+    # 15 (Semgrep) + 15 (SCA) + 15 (IaC) + 10 (workflows): lo que sumaban los jobs separados.
+    timeout-minutes: 55
+    permissions:
+      contents: read
+      security-events: write # solo se usa si subir_sarif = true
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+
+      # Semgrep CE con la imagen oficial fijada (returntocorp/semgrep-action está
+      # archivada). Genera SARIF completo y falla únicamente si hay hallazgos de
+      # severidad ERROR (los WARNING quedan registrados pero no bloquean).
+      # A Code Scanning sube el SARIF sin los hallazgos exceptuados con nosemgrep;
+      # el completo va siempre al artifact. --user y HOME=/tmp para que git acepte
+      # el repositorio aunque el contenedor no sea root.
+      - name: Semgrep scan (p/ci, p/owasp-top-ten, p/secrets + reglas propias)
+        id: semgrep
+        if: ${{ !cancelled() }}
+        env:
+          SEMGREP_SEND_METRICS: 'off'
+          RUTA: ${{ inputs.ruta }}
+          CONFIG_PROPIA: ${{ needs.preparar.outputs.config_semgrep }}
+          # Excepciones vigentes del manifiesto: "--exclude-rule id1 --exclude-rule id2"
+          EXCLUIR: ${{ needs.preparar.outputs.semgrep_exclude }}
+        run: |
+          set -euo pipefail
+          # Un PR podría traer semgrep.json o semgrep.sarif; si Semgrep fallara sin escribir
+          # su salida, el paso leería la versión del PR.
+          rm -f semgrep.json semgrep.sarif
+          # Un solo escaneo con dos salidas: SARIF (para Code Scanning/artifact)
+          # y JSON (para decidir el bloqueo por severidad).
+          # shellcheck disable=SC2086
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e SEMGREP_SEND_METRICS=off \
+            -v "$GITHUB_WORKSPACE:/src" -w /src semgrep/semgrep:1.174.0 \
+            semgrep scan \
+              --config p/ci --config p/owasp-top-ten --config p/secrets $CONFIG_PROPIA \
+              $EXCLUIR --metrics=off --sarif-output=semgrep.sarif --json-output=semgrep.json --text \
+              "$RUTA" || true
+          # Bloqueo: cualquier hallazgo con severidad ERROR hace fallar el job
+          # (equivale a `--error` restringido a ERROR).
+          python3 - <<'PY'
+          import json, sys
+          datos = json.load(open("semgrep.json"))
+          errores = [r for r in datos.get("results", []) if r["extra"]["severity"] == "ERROR"]
+          avisos = [r for r in datos.get("results", []) if r["extra"]["severity"] != "ERROR"]
+          print(f"Semgrep: {len(errores)} hallazgos ERROR, {len(avisos)} WARNING/INFO")
+          for r in errores:
+              print(f"  ERROR {r['check_id']} {r['path']}:{r['start']['line']}")
+          sys.exit(1 if errores else 0)
+          PY
+
+      # Semgrep omite del JSON los hallazgos exceptuados con `nosemgrep: <id>`,
+      # pero los deja en el SARIF marcados con suppressions[].kind = "inSource",
+      # y Code Scanning no lee esa marca: abre la alerta igual. A Code Scanning
+      # va una copia sin ellos; el SARIF completo, que sí los registra, queda en
+      # el artifact para auditoría. El bloqueo no cambia: lo decide el JSON.
+      - name: Quitar del SARIF los hallazgos exceptuados con nosemgrep
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f semgrep.sarif ]; then
+            echo "::warning::No hay semgrep.sarif: el escaneo no llegó a escribirlo."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+
+          # Exceptuado: alguna supresión inSource y ninguna rechazada o en
+          # revisión (SARIF 2.1.0). Semgrep no escribe `status`.
+          def exceptuado(r):
+              sup = r.get("suppressions") or []
+              return (any(s.get("kind") == "inSource" for s in sup)
+                      and not any(s.get("status") in ("rejected", "underReview") for s in sup))
+
+          with open("semgrep.sarif", encoding="utf-8") as f:
+              sarif = json.load(f)
+          quitados = []
+          for run in sarif.get("runs") or []:
+              resultados = run.get("results") or []
+              quitados += [r for r in resultados if exceptuado(r)]
+              if "results" in run:
+                  run["results"] = [r for r in resultados if not exceptuado(r)]
+          with open("semgrep-code-scanning.sarif", "w", encoding="utf-8") as f:
+              json.dump(sarif, f)
+          print(f"SARIF: {len(quitados)} hallazgos exceptuados con nosemgrep no van a Code Scanning")
+          for r in quitados:
+              fisica = ((r.get("locations") or [{}])[0]).get("physicalLocation") or {}
+              uri = (fisica.get("artifactLocation") or {}).get("uri")
+              linea = (fisica.get("region") or {}).get("startLine")
+              print(f"  {r.get('ruleId')} {uri}:{linea}")
+          PY
+
+      - name: Subir SARIF de Semgrep a Code Scanning (Modo A/B)
+        if: inputs.subir_sarif && always()
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          # Sin los exceptuados con nosemgrep (paso anterior).
+          sarif_file: semgrep-code-scanning.sarif
+          category: semgrep${{ needs.preparar.outputs.sufijo_sarif }}
+
+      # En todos los modos: en B0 es la única salida del escaneo, y en A/B es
+      # la constancia de lo exceptuado, que Code Scanning ya no muestra.
+      - name: Guardar SARIF completo de Semgrep como artifact (auditoría; única salida en B0)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sarif-semgrep-${{ needs.preparar.outputs.slug }}
+          path: |
+            semgrep.sarif
+            semgrep-code-scanning.sarif
+          retention-days: 30
+
+      - name: Descargar excepciones generadas (.trivyignore.yaml)
+        if: ${{ !cancelled() }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: excepciones-generadas-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.preparar.outputs.slug }}
+          path: excepciones-generadas
+
+      - name: Resolver configuración de Trivy y aplicar .trivyignore.yaml generado
+        if: ${{ !cancelled() }}
+        id: trivycfg
+        run: |
+          # .trivyignore.yaml se GENERA desde .devsecops.yml (nunca a mano).
+          cp excepciones-generadas/trivyignore.yaml .trivyignore.yaml
+          # Si bootstrap-repo.sh copió config/trivy.yaml se usa; si no, vacío
+          # (la acción omite --config cuando el valor está vacío).
+          if [[ -f .github/trivy.yaml ]]; then echo "ruta=.github/trivy.yaml" >> "$GITHUB_OUTPUT"; else echo "ruta=" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Checkov
+        id: checkov_iac
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_iac == 'true' }}
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # master @ 2026-12-01 (tag v12.3150.0, checkov 3.4.14)
+        with:
+          directory: ${{ inputs.ruta }}
+          # github_actions NO va aquí: lo analiza el paso «Checkov sobre .github/workflows» de este job, que corre siempre y sobre
+          # `.github/workflows` (este paso solo ve `ruta` y solo corre si hay IaC).
+          framework: terraform,dockerfile,kubernetes
+          soft_fail: false
+          quiet: true
+          output_format: cli,sarif
+          output_file_path: console,resultados-checkov
+          download_external_modules: false
+          # Excepciones vigentes del manifiesto (IDs CKV_* separados por comas)
+          skip_check: ${{ needs.preparar.outputs.checkov_skip }}
+
+      - name: Trivy config (misconfiguraciones; bloquea en ${{ inputs.bloquear_en }})
+        id: trivy_config
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_iac == 'true' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: .trivyignore.yaml
+        with:
+          scan-type: config
+          scan-ref: ${{ inputs.ruta }}
+          severity: ${{ inputs.bloquear_en }}
+          exit-code: '1'
+          format: sarif
+          # Ídem Trivy fs: sin esto `bloquear_en` no se aplica al generar SARIF.
+          limit-severities-for-sarif: true
+          output: trivy-config.sarif
+          # Un módulo con `count = var.habilitar_x ? 1 : 0` queda en 0 con el valor
+          # por defecto y Trivy no lo analiza; el tfvars del ambiente lo enciende.
+          tf-vars: ${{ inputs.trivy_tf_vars }}
+
+      # Si el paso de Trivy no llegó a correr (por ejemplo, porque Checkov falló
+      # antes), el archivo no existe y la subida hacía fallar el job por una
+      # razón que nada tiene que ver con la seguridad del código.
+      - name: Subir SARIF de Trivy config a Code Scanning (Modo A/B)
+        if: inputs.subir_sarif && always() && needs.preparar.outputs.hay_iac == 'true' && hashFiles('trivy-config.sarif') != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-config${{ needs.preparar.outputs.sufijo_sarif }}
+
+      # Checkov no siempre deja el SARIF en resultados-checkov/results_sarif.sarif
+      # (depende de la versión de la acción y de los frameworks analizados). La
+      # ruta fija hacía fallar la subida —y con ella el job y la compuerta del
+      # PR— aunque checkov hubiera pasado sin hallazgos. Se localiza el archivo
+      # y, si no aparece, se avisa sin bloquear: el control es checkov, que ya
+      # corrió y bloquea por su cuenta; esto solo alimenta Code Scanning.
+      - name: Localizar SARIF de Checkov
+        id: sarif_checkov
+        if: always() && needs.preparar.outputs.hay_iac == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # `output_file_path: console,resultados-checkov` no crea un directorio:
+          # checkov escribe el SARIF en un ARCHIVO llamado `resultados-checkov`.
+          # Se contemplan los dos casos porque el comportamiento cambió entre
+          # versiones. upload-sarif exige extensión .sarif, así que se copia.
+          archivo=""
+          if [[ -d resultados-checkov ]]; then
+            archivo=$(find resultados-checkov -name '*.sarif' -type f | head -1 || true)
+          elif [[ -f resultados-checkov ]]; then
+            cp resultados-checkov checkov.sarif
+            archivo=checkov.sarif
+          fi
+          if [[ -z "$archivo" ]]; then
+            archivo=$(find . -maxdepth 3 -name 'results_sarif.sarif' -type f 2>/dev/null | head -1 || true)
+          fi
+          if [[ -z "$archivo" ]]; then
+            echo "::warning::Checkov no dejó ningún SARIF; no se sube a Code Scanning."
+            # shellcheck disable=SC2012  # listado para una persona, no se procesa
+            ls -la resultados-checkov 2>&1 | sed 's/^/  /' || echo "  (no existe)"
+          else
+            echo "SARIF de Checkov: $archivo ($(wc -c <"$archivo") bytes)"
+          fi
+          echo "archivo=$archivo" >> "$GITHUB_OUTPUT"
+
+      - name: Subir SARIF de Checkov a Code Scanning (Modo A/B)
+        if: inputs.subir_sarif && always() && steps.sarif_checkov.outputs.archivo != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: ${{ steps.sarif_checkov.outputs.archivo }}
+          category: checkov${{ needs.preparar.outputs.sufijo_sarif }}
+
+      # La ruta del SARIF de Checkov sale de «Localizar SARIF de Checkov»: con la
+      # ruta fija `resultados-checkov/results_sarif.sarif`, checkov 3.3.x deja
+      # `resultados-checkov` como ARCHIVO y upload-artifact fallaba con ENOTDIR,
+      # tumbando el job aunque checkov no tuviera hallazgos (aviso de Gobernanza
+      # Contable, 2026-11-26).
+      - name: Guardar SARIF de IaC como artifact (Modo B0)
+        if: inputs.subir_sarif == false && always() && needs.preparar.outputs.hay_iac == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sarif-iac-${{ needs.preparar.outputs.slug }}
+          path: |
+            trivy-config.sarif
+            ${{ steps.sarif_checkov.outputs.archivo }}
+          retention-days: 30
+
+      # Checkov (github_actions) sobre `.github/workflows`, SIEMPRE.
+      # Hasta la 2.6 los workflows solo los analizaba el paso de IaC, que corre únicamente si
+      # `ruta` tiene IaC y solo mira esa `ruta`. Checkov descarta en silencio, sin error ni
+      # `skipped`, el workflow que no cumple su esquema (una expresión en `cancel-in-progress`,
+      # el permiso `attestations`). Por eso se usa el CLI con salida JSON y se comprueba que
+      # cada workflow produjo resultados: el que no, se avisa por su nombre.
+      # Versión fijada: la misma que mide la prueba checkov_workflows.py del estándar.
+      # Las excepciones vigentes del manifiesto (CKV_*) se aplican igual que en IaC.
+      - name: Instalar Checkov
+        if: ${{ !cancelled() && hashFiles('.github/workflows/*.yml', '.github/workflows/*.yaml') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          req="$GITHUB_WORKSPACE/.github/herramientas-python/checkov.txt"
+          if [[ ! -f "$req" ]]; then
+            echo "::error::Falta .github/herramientas-python/checkov.txt (Checkov fijado con hashes), así que no se puede analizar .github/workflows. Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+            exit 1
+          fi
+          venv="$RUNNER_TEMP/herramientas/checkov"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"
+          # Solo el ejecutable al PATH: el python3 de su venv taparía al del sistema,
+          # que es el que usan los pasos siguientes.
+          mkdir -p "$RUNNER_TEMP/herramientas/bin"
+          ln -sf "$venv/bin/checkov" "$RUNNER_TEMP/herramientas/bin/checkov"
+          echo "$RUNNER_TEMP/herramientas/bin" >> "$GITHUB_PATH"
+
+      - name: Checkov sobre .github/workflows
+        if: ${{ !cancelled() }}
+        id: checkov
+        env:
+          SKIP: ${{ needs.preparar.outputs.checkov_skip }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          if ! compgen -G '.github/workflows/*.yml' >/dev/null && ! compgen -G '.github/workflows/*.yaml' >/dev/null; then
+            echo "Sin workflows en .github/workflows: nada que analizar."
+            exit 0
+          fi
+          mkdir -p resultados-workflows
+          args=(-d .github/workflows --framework github_actions -o json -o sarif
+                --output-file-path "resultados-workflows/resultados.json,resultados-workflows/resultados.sarif")
+          if [[ -n "${SKIP:-}" ]]; then args+=(--skip-check "$SKIP"); fi
+          rc=0
+          checkov "${args[@]}" >/dev/null 2>resultados-workflows/checkov-stderr.txt || rc=$?
+          # rc 1 = hallazgos; cualquier otro código distinto de 0 = Checkov no pudo correr.
+          if [[ "$rc" -gt 1 ]]; then
+            echo "::error::Checkov terminó con código $rc sin analizar:"
+            sed 's/^/  /' resultados-workflows/checkov-stderr.txt
+            exit "$rc"
+          fi
+          python3 - <<'PY'
+          import glob, json, os, sys
+          try:
+              j = json.load(open("resultados-workflows/resultados.json", encoding="utf-8"))
+          except (OSError, ValueError) as e:
+              print(f"::error::Checkov no dejó un JSON legible ({e}): no se sabe qué workflows se analizaron")
+              sys.exit(3)
+          j = j if isinstance(j, dict) else j[0]
+          res = j.get("results", {})
+          vistos = {os.path.basename(x["file_path"]) for k in ("passed_checks", "failed_checks", "skipped_checks") for x in res.get(k, [])}
+          todos = sorted(os.path.basename(f) for f in glob.glob(".github/workflows/*.y*ml"))
+          omitidos = [f for f in todos if f not in vistos]
+          fallos = res.get("failed_checks", [])
+          resumen = [f"Checkov analizó {len(todos) - len(omitidos)} de {len(todos)} workflows; {len(fallos)} hallazgo(s)."]
+          for x in fallos:
+              print(f"::error file=.github/workflows/{os.path.basename(x['file_path'])}::{x['check_id']} {x.get('check_name', '')} ({x.get('resource', '')})")
+          for f in omitidos:
+              print(f"::warning file=.github/workflows/{f}::Checkov no analizó este workflow: lo descartó sin avisar porque no cumple su esquema (una expresión en concurrency.cancel-in-progress o un permiso que no conoce, como attestations). El job pasa, pero este archivo no se miró.")
+              resumen.append(f"- SIN ANALIZAR: {f}")
+          print("\n".join(resumen))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("### Checkov sobre .github/workflows\n" + "\n".join(resumen) + "\n")
+          PY
+          guardia=$?
+          # La guardia fallando (JSON ilegible) pesa más que un rc 0 de Checkov: no se sabe qué se miró.
+          if [[ "$guardia" -ne 0 ]]; then exit "$guardia"; fi
+          exit "$rc"
+
+      - name: Subir SARIF de los workflows a Code Scanning (Modo A/B)
+        if: inputs.subir_sarif && always() && hashFiles('resultados-workflows/resultados.sarif') != ''
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: resultados-workflows/resultados.sarif
+          category: checkov-workflows${{ needs.preparar.outputs.sufijo_sarif }}
+
+      - name: Guardar SARIF de los workflows como artifact (Modo B0)
+        if: inputs.subir_sarif == false && always() && hashFiles('resultados-workflows/resultados.sarif') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sarif-workflows-${{ needs.preparar.outputs.slug }}
+          path: resultados-workflows/resultados.sarif
+          retention-days: 30
+
+      # SCA: vulnerabilidades en dependencias. Trivy fs (bloqueante) + auditoría
+      # nativa del ecosistema (npm audit / pnpm audit / pip-audit) + OSV-Scanner
+      # informativo.
+      # Nota: OSV-Scanner oficial se distribuye como workflow reutilizable, que no
+      # puede anidarse aquí; se ejecuta su contenedor solo con fines de informe.
+      - name: Trivy fs (vulnerabilidades en lockfiles; bloquea en ${{ inputs.bloquear_en }})
+        id: trivy_fs
+        if: ${{ !cancelled() }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_IGNOREFILE: .trivyignore.yaml
+          # Dependencias de desarrollo: corren en el CI con acceso a secretos.
+          # Por variable y no solo en trivy.yaml, porque hay repositorios sin
+          # .github/trivy.yaml o con la copia 2.0.
+          TRIVY_INCLUDE_DEV_DEPS: 'true'
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.ruta }}
+          scanners: vuln
+          severity: ${{ inputs.bloquear_en }}
+          ignore-unfixed: true
+          exit-code: '1'
+          format: sarif
+          # Sin esto trivy-action borra TRIVY_SEVERITY al generar SARIF
+          # (entrypoint.sh de v0.36.0) y Trivy bloquea con cualquier severidad,
+          # ignorando `bloquear_en`. El SARIF queda acotado a esas severidades.
+          limit-severities-for-sarif: true
+          output: trivy-fs.sarif
+          trivy-config: ${{ steps.trivycfg.outputs.ruta }}
+
+      - name: Node.js
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_node == 'true' }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ vars.NODE_VERSION || '22' }}
+
+      # npm audit sobre package-lock.json, con el umbral y las excepciones de
+      # `herramienta: npm-audit` aplicados sobre el JSON, aviso por aviso (npm
+      # audit no tiene cómo ignorar un aviso). Medido con npm 12, mismo formato
+      # desde npm 7: cada aviso figura una vez, como objeto en `via` del paquete
+      # afectado, con su GHSA en `url` y su severidad; los `via` de texto son
+      # dependencias vulnerables, y suben la severidad del paquete que las usa.
+      # Por eso decide la severidad del aviso, no la del paquete: exceptuar el
+      # aviso de una dependencia no deja bloqueando a quien la usa. El JSON no
+      # trae CVE: la excepción va por el GHSA.
+      # Pruebas: 02-pipelines/pruebas-workflows/auditoria_pnpm.py
+      - name: npm audit (solo dependencias de producción, nivel high)
+        id: npm_audit
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_node == 'true' }}
+        working-directory: ${{ inputs.ruta }}
+        env:
+          # Excepciones vigentes del manifiesto con herramienta npm-audit: "ID ..."
+          IGNORAR: ${{ needs.preparar.outputs.npm_audit_ignore }}
+        run: |
+          set -euo pipefail
+          if [[ -f pnpm-lock.yaml && ! -f package-lock.json ]]; then
+            echo "Hay pnpm-lock.yaml: lo audita el paso 'pnpm audit'."
+            exit 0
+          elif [[ ! -f package-lock.json ]]; then
+            echo "::warning::Sin package-lock.json ni pnpm-lock.yaml: no hay auditoría nativa (yarn y bun no se auditan); la cobertura queda en Trivy fs."
+            exit 0
+          fi
+          export INFORME="$RUNNER_TEMP/npm-audit.json" LOG="$RUNNER_TEMP/npm-audit.log"
+          # El código de salida de npm no decide (sale con 1 por un low): decide el JSON.
+          npm audit --omit=dev --json >"$INFORME" 2>"$LOG" || true
+          python3 - <<'PY'
+          import json, os, sys
+          NIVEL = {"info": 0, "low": 1, "moderate": 2, "high": 3, "critical": 4}
+          UMBRAL = "high"
+          try:
+              with open(os.environ["INFORME"], encoding="utf-8") as f:
+                  d = json.load(f)
+          except (OSError, ValueError):
+              d = None
+          vulns = d.get("vulnerabilities") if isinstance(d, dict) else None
+          avisos = {}
+          if isinstance(vulns, dict):
+              for paquete, v in vulns.items():
+                  for via in (v or {}).get("via") or []:
+                      if isinstance(via, dict):
+                          avisos[via.get("url") or via.get("source") or f"{paquete}:{via.get('title')}"] = via
+          # Un registro caído da {"message", "error"} sin `vulnerabilities`; y
+          # paquetes vulnerables sin ningún aviso sería un formato que no se entiende.
+          if not isinstance(vulns, dict) or (vulns and not avisos):
+              motivo = (d.get("message") or d.get("error")) if isinstance(d, dict) else None
+              print(f"::error::npm audit no llegó a auditar ({motivo or 'la salida no es un informe de npm audit'})."
+                    " Un análisis que no corrió no se aprueba.")
+              try:
+                  with open(os.environ["LOG"], encoding="utf-8") as f:
+                      print(f.read()[-2000:])
+              except OSError:
+                  pass
+              sys.exit(1)
+          ignorar = {i.upper() for i in os.environ.get("IGNORAR", "").split()}
+          bloqueantes, exceptuados, total = [], [], len(avisos)
+          for via in avisos.values():
+              sev = str(via.get("severity", "")).lower()
+              sev = sev if sev in NIVEL else "critical"  # desconocida: criterio conservador
+              if NIVEL[sev] < NIVEL[UMBRAL]:
+                  continue
+              ghsa = str(via.get("url") or "").rstrip("/").rsplit("/", 1)[-1]
+              linea = f"{ghsa or via.get('source')} {sev} {via.get('name')}@{via.get('range')} ({via.get('title')})"
+              (exceptuados if ghsa.upper() in ignorar else bloqueantes).append(linea)
+          for linea in exceptuados:
+              print(f"::notice::Exceptuado por .devsecops.yml: {linea}")
+          for linea in bloqueantes:
+              print(f"::error::{linea}")
+          print(f"npm audit: {total} avisos; {len(bloqueantes)} bloquean (>= {UMBRAL}), {len(exceptuados)} exceptuados.")
+          sys.exit(1 if bloqueantes else 0)
+          PY
+
+      # pnpm audit sobre pnpm-lock.yaml, con el criterio de npm audit
+      # (producción, nivel high). El umbral y las excepciones se aplican sobre el
+      # JSON y no con opciones de pnpm, por dos cosas medidas con pnpm 11.25.0:
+      # - `--ignore ID` no filtra: escribe auditConfig.ignoreGhsas en
+      #   pnpm-workspace.yaml, acepta cualquier texto y sale con 0.
+      # - Lo que el repositorio declara en auditConfig sale de `advisories`, pero
+      #   metadata.vulnerabilities lo sigue contando. Esa diferencia delata una
+      #   excepción fuera de .devsecops.yml (D5).
+      # Pruebas: 02-pipelines/pruebas-workflows/auditoria_pnpm.py
+      - name: pnpm audit (solo dependencias de producción, nivel high)
+        id: pnpm_audit
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_node == 'true' }}
+        working-directory: ${{ inputs.ruta }}
+        env:
+          # Excepciones vigentes del manifiesto con herramienta npm-audit: "ID ..."
+          IGNORAR: ${{ needs.preparar.outputs.npm_audit_ignore }}
+          COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          if [[ ! -f pnpm-lock.yaml ]]; then
+            echo "Sin pnpm-lock.yaml: pnpm audit no aplica a este componente."
+            exit 0
+          fi
+          if ! command -v corepack >/dev/null; then
+            echo "::error::No hay Corepack en este Node.js (Node 25 dejó de incluirlo): no se puede auditar pnpm-lock.yaml. Fije NODE_VERSION en 22 o 24."
+            exit 1
+          fi
+          export INFORME="$RUNNER_TEMP/pnpm-audit.json" LOG="$RUNNER_TEMP/pnpm-audit.log"
+          # Corepack usa el pnpm del `packageManager` de package.json. El código
+          # de salida de pnpm no decide (sale con 1 por un moderado): decide el JSON.
+          corepack pnpm audit --prod --json >"$INFORME" 2>"$LOG" || true
+          python3 - <<'PY'
+          import json, os, sys
+          NIVEL = {"info": 0, "low": 1, "moderate": 2, "high": 3, "critical": 4}
+          UMBRAL = "high"  # el mismo que npm audit --audit-level=high
+          try:
+              with open(os.environ["INFORME"], encoding="utf-8") as f:
+                  d = json.load(f)
+          except (OSError, ValueError):
+              d = None
+          if not isinstance(d, dict) or not isinstance(d.get("advisories"), dict):
+              err = d.get("error") if isinstance(d, dict) else None
+              motivo = (f"{err.get('code')}: {err.get('message')}" if isinstance(err, dict)
+                        else "la salida no es un informe de pnpm audit")
+              print(f"::error::pnpm audit no llegó a auditar ({motivo}). Un análisis que no corrió no se aprueba.")
+              try:
+                  with open(os.environ["LOG"], encoding="utf-8") as f:
+                      print(f.read()[-2000:])
+              except OSError:
+                  pass
+              sys.exit(1)
+          ignorar = {i.upper() for i in os.environ.get("IGNORAR", "").split()}
+          listados = dict.fromkeys(NIVEL, 0)
+          bloqueantes, exceptuados = [], []
+          for a in d["advisories"].values():
+              sev = str(a.get("severity", "")).lower()
+              sev = sev if sev in NIVEL else "critical"  # desconocida: criterio conservador
+              listados[sev] += 1
+              if NIVEL[sev] < NIVEL[UMBRAL]:
+                  continue
+              ids = {str(x).upper() for x in [a.get("github_advisory_id"), *(a.get("cves") or [])] if x}
+              versiones = ",".join(sorted({str(v.get("version")) for v in a.get("findings") or []})) or "?"
+              linea = (f"{a.get('github_advisory_id') or a.get('id')} {sev} {a.get('module_name')}@{versiones}"
+                       f" (corregido en {a.get('patched_versions') or 'ninguna'})")
+              (exceptuados if ids & ignorar else bloqueantes).append(linea)
+          for linea in exceptuados:
+              print(f"::notice::Exceptuado por .devsecops.yml: {linea}")
+          for linea in bloqueantes:
+              print(f"::error::{linea}")
+          # metadata cuenta un aviso por entrada (medido: no por ruta ni por versión).
+          meta = (d.get("metadata") or {}).get("vulnerabilities") or {}
+          ocultos = {s: int(meta.get(s) or 0) - listados[s] for s in NIVEL if NIVEL[s] >= NIVEL[UMBRAL]}
+          ocultos = {s: n for s, n in ocultos.items() if n > 0}
+          if ocultos:
+              print("::error::pnpm ocultó " + ", ".join(f"{n} {s}" for s, n in ocultos.items())
+                    + " por configuración del repositorio (auditConfig.ignoreGhsas o ignoreCves). Las excepciones"
+                    " van en .devsecops.yml (D5): quítelas de ahí y regístrelas en seguridad.excepciones[] con"
+                    " herramienta npm-audit.")
+          print(f"pnpm audit: {sum(listados.values())} avisos; {len(bloqueantes)} bloquean (>= {UMBRAL}), "
+                f"{len(exceptuados)} exceptuados.")
+          sys.exit(1 if bloqueantes or ocultos else 0)
+          PY
+
+      - name: Python
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_python == 'true' }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ vars.PYTHON_VERSION || '3.12' }}
+
+      - name: pip-audit
+        id: pip_audit
+        if: ${{ !cancelled() && needs.preparar.outputs.hay_python == 'true' }}
+        working-directory: ${{ inputs.ruta }}
+        env:
+          # Excepciones vigentes del manifiesto: "--ignore-vuln ID ..."
+          IGNORAR: ${{ needs.preparar.outputs.pip_ignore }}
+        run: |
+          set -euo pipefail
+          # pip-audit y uv van fijados con hashes (--require-hashes), cada uno en su venv;
+          # los copia bootstrap-repo.sh desde 02-pipelines/config/herramientas-python/.
+          # Ver README de 02-pipelines, sección 8.1.
+          carpeta="$GITHUB_WORKSPACE/.github/herramientas-python"
+          instalar() {
+            local nombre="$1" req="$carpeta/$1.txt"
+            if [[ ! -f "$req" ]]; then
+              echo "::error::Falta .github/herramientas-python/$nombre.txt ($nombre fijado con hashes), así que no se puede auditar. Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+              exit 1
+            fi
+            python -m venv "$RUNNER_TEMP/herramientas/$nombre"
+            "$RUNNER_TEMP/herramientas/$nombre/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"
+          }
+          instalar pip-audit
+          pip_audit="$RUNNER_TEMP/herramientas/pip-audit/bin/pip-audit"
+          # Mismo orden que security-local.sh (D1): uv.lock, requirements.txt, pyproject.toml.
+          # shellcheck disable=SC2086
+          if [[ -f uv.lock ]]; then
+            instalar uv
+            "$RUNNER_TEMP/herramientas/uv/bin/uv" export --frozen --all-extras --all-groups --no-emit-workspace \
+              --format requirements-txt --quiet -o "$RUNNER_TEMP/pip-audit-uv.requirements.txt"
+            "$pip_audit" -r "$RUNNER_TEMP/pip-audit-uv.requirements.txt" --require-hashes --disable-pip --strict $IGNORAR
+          elif [[ -f requirements.txt ]]; then
+            "$pip_audit" -r requirements.txt --strict $IGNORAR
+          else
+            # Solo pyproject.toml: pip-audit resuelve sus dependencias declaradas y no
+            # instala el proyecto. Sin [project].dependencies estáticas no hay nada que
+            # resolver, y auditar "nada" en verde ocultaría que el control no corrió.
+            # Falla cerrado: los proyectos Poetry sin [project] ni requirements.txt
+            # exportado dejan de pasar este paso. security-local.sh aplica la misma guarda
+            # (termina con código 3). Se ejecuta con el Python del venv de pip-audit, que
+            # trae tomli (tomllib solo existe desde Python 3.11).
+            "$RUNNER_TEMP/herramientas/pip-audit/bin/python" - <<'PY'
+          import sys
+          try:
+              import tomllib
+          except ImportError:
+              try:
+                  import tomli as tomllib
+              except ImportError:
+                  print("::error::No se puede leer pyproject.toml: el Python de pip-audit no trae tomllib ni tomli.")
+                  sys.exit(1)
+          with open("pyproject.toml", "rb") as f:
+              proyecto = tomllib.load(f).get("project")
+          if proyecto is None:
+              print("::error::pyproject.toml no tiene [project]: pip-audit no puede resolver dependencias. Use requirements.txt o uv.lock.")
+              sys.exit(1)
+          if "dependencies" in (proyecto.get("dynamic") or []) or "dependencies" not in proyecto:
+              print("::error::[project].dependencies falta o es dinámica en pyproject.toml: pip-audit no puede resolverla. Declárela o use requirements.txt o uv.lock.")
+              sys.exit(1)
+          PY
+            "$pip_audit" --strict $IGNORAR .
+          fi
+
+      - name: OSV-Scanner (informativo, no bloqueante)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        env:
+          RUTA: ${{ inputs.ruta }}
+        run: |
+          docker run --rm -v "$PWD:/src" ghcr.io/google/osv-scanner:v2.5.1 \
+            scan source --recursive "/src/$RUTA" || true
+
+      - name: Subir SARIF de Trivy fs a Code Scanning (Modo A/B)
+        if: inputs.subir_sarif && always()
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs${{ needs.preparar.outputs.sufijo_sarif }}
+
+      - name: Guardar SARIF de Trivy fs como artifact (Modo B0)
+        if: inputs.subir_sarif == false && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sarif-trivy-fs-${{ needs.preparar.outputs.slug }}
+          path: trivy-fs.sarif
+          retention-days: 30
+
+      # Resumen de seguridad (reemplaza al job `resumen` de la 2.18): tabla en el
+      # Step Summary y falla si alguno de los escáneres de este job falló o se
+      # canceló. 'skipped' es aceptable (herramienta no aplicable). El bloqueo de
+      # Gitleaks y Snyk lo da el resultado del reusable, que es failure si
+      # cualquiera de sus jobs falla.
+      - name: Resumen de seguridad
+        if: always()
+        env:
+          R_SEMGREP: ${{ steps.semgrep.outcome }}
+          R_CHECKOV_IAC: ${{ steps.checkov_iac.outcome }}
+          R_TRIVY_CONFIG: ${{ steps.trivy_config.outcome }}
+          R_CHECKOV_WORKFLOWS: ${{ steps.checkov.outcome }}
+          R_TRIVY_FS: ${{ steps.trivy_fs.outcome }}
+          R_NPM_AUDIT: ${{ steps.npm_audit.outcome }}
+          R_PNPM_AUDIT: ${{ steps.pnpm_audit.outcome }}
+          R_PIP_AUDIT: ${{ steps.pip_audit.outcome }}
+          STACK: ${{ needs.preparar.outputs.stack }}
+          BLOQUEAR_EN: ${{ inputs.bloquear_en }}
+          HAY_EXCEPCIONES: ${{ needs.preparar.outputs.hay_excepciones }}
+        run: |
+          {
+            echo "## Seguridad estática — stack: \`$STACK\` — bloquea en: $BLOQUEAR_EN"
+            echo ""
+            echo "| Control | Herramienta | Resultado |"
+            echo "|---|---|---|"
+            echo "| SAST | Semgrep CE | ${R_SEMGREP:-sin ejecutar} |"
+            echo "| IaC | Checkov | ${R_CHECKOV_IAC:-sin ejecutar} |"
+            echo "| IaC | Trivy config | ${R_TRIVY_CONFIG:-sin ejecutar} |"
+            echo "| Workflows | Checkov (github_actions) | ${R_CHECKOV_WORKFLOWS:-sin ejecutar} |"
+            echo "| SCA | Trivy fs | ${R_TRIVY_FS:-sin ejecutar} |"
+            echo "| SCA | npm audit | ${R_NPM_AUDIT:-sin ejecutar} |"
+            echo "| SCA | pnpm audit | ${R_PNPM_AUDIT:-sin ejecutar} |"
+            echo "| SCA | pip-audit | ${R_PIP_AUDIT:-sin ejecutar} |"
+            echo ""
+            echo "Secretos (Gitleaks) y Snyk corren en sus propios jobs de este run."
+            echo "Excepciones vigentes aplicadas desde .devsecops.yml: $HAY_EXCEPCIONES (ver job 'Detectar stack y excepciones')."
+          } >> "$GITHUB_STEP_SUMMARY"
+          # 'skipped' es aceptable (herramienta no aplicable); 'failure'/'cancelled' bloquea.
+          for r in "$R_SEMGREP" "$R_CHECKOV_IAC" "$R_TRIVY_CONFIG" "$R_CHECKOV_WORKFLOWS" "$R_TRIVY_FS" "$R_NPM_AUDIT" "$R_PNPM_AUDIT" "$R_PIP_AUDIT"; do
+            if [[ "$r" == "failure" || "$r" == "cancelled" ]]; then
+              echo "::error::Al menos un escáner de este job falló. Revise los pasos anteriores."
+              exit 1
+            fi
+          done
+
+  # ---------------------------------------------------------------------------
+  # snyk (opcional): solo si el caller heredó SNYK_TOKEN. Plan Free: 400 tests
+  # OSS/mes; por eso se usa como segunda opinión y no como bloqueo principal.
+  # snyk/actions/node ejecuta `snyk test` dentro de su contenedor (el mismo
+  # binario sirve para npm, pip, etc. con --all-projects).
+  # ---------------------------------------------------------------------------
+  snyk:
+    name: Snyk (opcional)
+    needs: preparar
+    if: ${{ needs.preparar.outputs.snyk_disponible == 'true' && !(inputs.solo_docs && github.event_name == 'pull_request') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+
+      - name: snyk test (todas las manifestaciones del componente)
+        # Nota: snyk/actions es un monorepo de acciones (node, python, setup,
+        # docker...). El SHA fija el repositorio COMPLETO, por lo que el mismo
+        # pin sirve para snyk/actions/setup o snyk/actions/python si se cambia
+        # la subruta; el comentario de versión aplica a todo el repo.
+        uses: snyk/actions/node@11b673cfb4b0dc0d860a1323caa199d54950dcce # master (2026-10-07)
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        with:
+          command: test
+          # --all-projects recorre el repo completo; acote con
+          # --exclude=<dir> si el monorepo tiene componentes que no aplican.
+          args: --all-projects --severity-threshold=high

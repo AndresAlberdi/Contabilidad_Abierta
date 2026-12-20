@@ -1,0 +1,38 @@
+# Dependencias y artefactos de compilación
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+
+# Entorno y secretos (nunca versionar)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Informes de seguridad locales y archivos temporales generados
+.security-reports/
+.trivyignore.yaml
+.gitleaksignore
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+*.log
+*.swp
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.deploy-log/
+serviceAccountKey*.json
+*-sa-key.json
+tfplan*
+.terraform/
+*.tfstate*
+*.auto.tfvars
+secrets.tfvars
+.trivy-cache/

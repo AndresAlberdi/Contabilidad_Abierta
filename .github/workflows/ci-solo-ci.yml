@@ -1,0 +1,511 @@
+# =============================================================================
+# ci-solo-ci.yml — Repositorio sin despliegue: solo calidad y seguridad
+# Versión: 2.10 | Fecha: 2026-12-15
+# -----------------------------------------------------------------------------
+# Para repositorios que no despliegan nada: documentación, scripts, registros,
+# herramientas de consulta. Llega hasta la compuerta (calidad + seguridad
+# estática) y se detiene ahí: sin construir imagen, sin desplegar-*, sin DAST,
+# sin release, sin identidad federada ni variables de nube.
+#
+# Flujo:
+#   PR → main y push a main ... preparar, calidad, seguridad-estatica → compuerta-pr
+#                                 (PR solo de documentación: sin calidad ni escáneres de código)
+#
+# Por qué existe. Antes, un repositorio sin despliegue tenía que elegir uno de
+# los stacks que despliegan y editarle a mano la condición de `construir`
+# (ProyectosGeneral: 12 líneas de diferencia sobre ci-python-cloudrun.yml). Ese
+# cambio propio choca con cada actualización del estándar, y si se olvida,
+# `desplegar-staging` corre en el push a main, no encuentra la identidad
+# federada y deja main en rojo (PRETSO, 2026-09-21).
+#
+# `calidad` mira qué hay en el repositorio (git ls-files) y comprueba solo eso:
+#   *.py ................ ruff (lint y formato)
+#   pruebas de Python ... pytest y cobertura mínima (COVERAGE_MIN)
+#   *.sh ................ ShellCheck (severidad warning)
+#   package.json ........ lint, typecheck, test y build del proyecto Node (abajo)
+#   .github/workflows ... actionlint (siempre hay: los del propio estándar)
+# Todo lo que está en `.github/` es copia del estándar —validar-manifiesto.py,
+# evaluar-zap.py— y ya lo comprueba el CI de SeguridadGeneral: se excluye de ruff
+# y de la detección de Python. Sin esa exclusión, `ruff format
+# --check` falla en todo repositorio nuevo porque esos scripts no siguen el
+# formato por defecto de ruff.
+#
+# Proyectos Node/TypeScript. Hay rama Node si `package.json` está versionado en la
+# RAÍZ del repositorio (el de una subcarpeta no cuenta). Alcance: npm y pnpm, con
+# el lockfile versionado (package-lock.json o pnpm-lock.yaml). Con otro gestor
+# (yarn.lock) o sin lockfile, `calidad` FALLA con un error explícito en el paso
+# «Instalar dependencias (Node)» (después de ruff, pytest, ShellCheck y actionlint, que sí
+# corren y informan): pasar en verde sin comprobar sería peor que no tener el job. Es un
+# cambio incompatible para un repositorio con un package.json de herramientas sin lockfile
+# (p. ej. solo para prettier): se arregla versionando el lockfile. Un monorepo con workspaces se
+# comprueba a través de los scripts del package.json de la raíz (por ejemplo,
+# `npm run lint --workspaces` o `pnpm -r lint` dentro de «lint»); no se recorren los
+# package.json de las subcarpetas. Las dependencias se instalan con
+# `--ignore-scripts` (política de cadena de suministro, 01-seguridad/08). Límite medido el
+# 2026-10-01: con ese flag NO corre ningún script de instalación, tampoco los de una
+# allowlist (`allowBuilds`/`onlyBuiltDependencies` no tienen efecto con --ignore-scripts).
+# Un proyecto que depende de compilar o generar algo en la instalación (módulos nativos)
+# no puede usar esta rama: conserva su propio job de calidad e integra solo
+# `seguridad-estatica` y `compuerta-pr`. Tampoco exige cobertura mínima (COVERAGE_MIN es de
+# Python). Después corren, en
+# orden, los scripts de NODE_SCRIPTS que package.json define; los que no define se
+# omiten y se dicen en el log. Si ninguno corrió, el job falla: un proyecto Node que
+# no ejecuta nada no está comprobado.
+#
+# La seguridad (gitleaks, Semgrep, Trivy fs, auditoría nativa, IaC si hay) la da
+# el reusable, con `stack: auto`.
+#
+# Variables (todas opcionales): PYTHON_VERSION (3.12), NODE_VERSION (22),
+#            NODE_SCRIPTS (lint typecheck test build), COVERAGE_MIN (70),
+#            BLOQUEAR_EN (CRITICAL,HIGH), GHAS_ENABLED
+# Secretos (opcional, solo si el repositorio usa Snyk): SNYK_TOKEN
+# =============================================================================
+name: CI solo-ci (sin despliegue)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  # Un PR cancela su corrida anterior (misma ref); cualquier otra corrida (push a main,
+  # tag, workflow_dispatch) tiene su grupo único y nunca se cancela. Es `github.run_id`
+  # y NO `github.sha`: con sha, el push de un tag vX.Y.Z y un workflow_dispatch sobre
+  # ese mismo commit compartirían grupo y la segunda corrida cancelaría la corrida
+  # ENTERA de la primera, incluido un despliegue a producción en curso (la concurrency
+  # propia del job, deploy-production, no lo evita: protege al job de otros jobs, no de
+  # que cancelen su corrida). Lo señaló la sesión de novuchat-site el 2026-10-01.
+  # La condición va en `group` y NO en
+  # `cancel-in-progress`: Checkov descarta en silencio, sin error ni aviso, todo
+  # workflow cuyo `cancel-in-progress` sea una expresión (medido el 2026-10-01 con
+  # checkov 3.3.13), y el job `iac` pasaba en verde sin analizarlo.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: ${{ vars.PYTHON_VERSION || '3.12' }}
+  NODE_VERSION: ${{ vars.NODE_VERSION || '22' }}
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Fase 0 — preparar: detecta si el PR solo cambia documentación (B2).
+  # ---------------------------------------------------------------------------
+  preparar:
+    name: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      solo_docs: ${{ steps.alcance.outputs.solo_docs }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # B2 (veredicto 2026-12-10): un PR que solo cambia documentación no corre calidad,
+      # construir ni los escáneres de código; Gitleaks y compuerta-pr corren siempre. Solo en
+      # pull_request (en push, tag y workflow_dispatch nunca se salta nada). Compara el commit de
+      # fusión del PR con su primer padre (fetch-depth: 2). .github/** siempre es código; ante
+      # cualquier duda se analiza todo. Pruebas: 02-pipelines/pruebas-workflows/solo_docs.py
+      - name: Detectar si el PR solo cambia documentación
+        id: alcance
+        env:
+          EVENTO: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          solo_docs=false
+          if [[ "$EVENTO" != "pull_request" ]]; then
+            echo "Evento $EVENTO: no se salta nada."
+          else
+            padres="$(git rev-list --parents -n 1 HEAD)"
+            read -r -a commits <<< "$padres"
+            if [[ ${#commits[@]} -ne 3 ]]; then
+              echo "::warning::HEAD no es el commit de fusión del PR: se analiza todo."
+            else
+              lista="${RUNNER_TEMP:-/tmp}/cambios-del-pr"
+              git diff --name-only --no-renames -z HEAD^1 HEAD > "$lista"
+              mapfile -d '' -t archivos < "$lista"
+              if [[ ${#archivos[@]} -eq 0 ]]; then
+                echo "El PR no cambia archivos: se analiza todo."
+              else
+                solo_docs=true
+                # Un enlace simbólico (120000) o un submódulo (160000) nunca es documentación,
+                # aunque su ruta sea *.md o docs/*: el modo manda. Se captura la salida antes
+                # de grep para que `pipefail` no falle por SIGPIPE ni por falta de coincidencias.
+                crudo="$(git diff --raw --no-renames HEAD^1 HEAD)"
+                if grep -Eq '^:(120000|160000) |^:[0-7]{6} (120000|160000) ' <<< "$crudo"; then
+                  solo_docs=false
+                  echo "Cuenta como código: el PR toca un enlace simbólico o un submódulo."
+                fi
+                for f in "${archivos[@]}"; do
+                  [[ "$solo_docs" == "true" ]] || break
+                  case "$f" in
+                    .github/*) solo_docs=false ;;
+                    docs/*|*.md) continue ;;
+                    *) solo_docs=false ;;
+                  esac
+                  echo "Cuenta como código: ${f//[$'\n\r']/ }"
+                  break
+                done
+                echo "Archivos cambiados: ${#archivos[@]}; solo documentación: $solo_docs"
+              fi
+            fi
+          fi
+          echo "solo_docs=$solo_docs" >> "$GITHUB_OUTPUT"
+
+  # ---------------------------------------------------------------------------
+  # Fase 1 — calidad: solo lo que el repositorio realmente tiene.
+  # ---------------------------------------------------------------------------
+  calidad:
+    name: calidad
+    needs: preparar
+    if: needs.preparar.outputs.solo_docs != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      COVERAGE_MIN: ${{ vars.COVERAGE_MIN || 70 }}
+      # Scripts de package.json que se ejecutan, en este orden. Solo letras, dígitos,
+      # «:», «_», «-» y espacios (se valida antes de usarla).
+      NODE_SCRIPTS: ${{ vars.NODE_SCRIPTS || 'lint typecheck test build' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # El job ejecuta código del repositorio (pytest): el token no tiene por
+          # qué quedar en .git/config a su alcance.
+          persist-credentials: false
+
+      # La salida de git se captura primero: si git falla, el paso falla (set -e)
+      # en vez de dar «no hay nada» y pasar en verde sin comprobar. Los flags se
+      # calculan con [[ -n ]] sobre esa salida, sin `| grep -q` ni `| head`: bajo
+      # pipefail esas tuberías cortan la lectura y devuelven 141 (SIGPIPE).
+      - name: Detectar qué hay que comprobar
+        id: detectar
+        run: |
+          set -euo pipefail
+          py="$(git ls-files -- '*.py' ':(exclude).github')"
+          sh="$(git ls-files -- '*.sh')"
+          wf="$(git ls-files -- '.github/workflows/*.yml' '.github/workflows/*.yaml')"
+          # Las convenciones por defecto de pytest (test_*.py y *_test.py). Con
+          # :(glob), `*` no cruza directorios: una carpeta test_datos/ con
+          # cargar.py dentro NO cuenta, y `mytest_helper.py` tampoco; pytest no los
+          # recoge y saldría «no tests ran».
+          pruebas="$(git ls-files -- ':(glob)test_*.py' ':(glob)**/test_*.py' ':(glob)*_test.py' ':(glob)**/*_test.py' ':(exclude).github')"
+
+          # uv y poetry no se instalan aquí: el paso «Instalar uv o poetry» los instala
+          # con hashes antes de «Instalar dependencias».
+          gestor=""
+          if   [[ -f uv.lock ]];              then gestor="uv";     instalar="uv sync --frozen --all-extras"
+          elif [[ -f poetry.lock ]];          then gestor="poetry"; instalar="poetry install --no-interaction"
+          elif [[ -f requirements-dev.txt ]]; then
+            gestor="pip"; instalar="pip install -r requirements-dev.txt"
+            if [[ -f requirements.txt ]]; then instalar="pip install -r requirements.txt -r requirements-dev.txt"; fi
+          elif [[ -f requirements.txt ]];     then gestor="pip"; instalar="pip install -r requirements.txt"
+          else instalar=""; fi
+
+          # Node: solo cuenta el package.json de la raíz y solo si está versionado.
+          # `git ls-files -- package.json` es una ruta literal: no baja a subcarpetas.
+          # Sin lockfile de npm o pnpm no se instala nada y el paso «Instalar dependencias
+          # (Node)» FALLA (no aquí: así ruff y pytest corren y se informan antes). No se
+          # pasa en verde sin comprobar.
+          # --ignore-scripts: política de cadena de suministro (01-seguridad/08); no corre
+          # ni los scripts de una allowlist (ver la cabecera).
+          nodo="$(git ls-files -- package.json)"
+          lock_pnpm="$(git ls-files -- pnpm-lock.yaml)"
+          lock_npm="$(git ls-files -- package-lock.json)"
+          gestor_node=""
+          instalar_node=""
+          if [[ -n "$nodo" ]]; then
+            if   [[ -n "$lock_pnpm" ]]; then gestor_node="pnpm"; instalar_node="pnpm install --frozen-lockfile --ignore-scripts"
+            elif [[ -n "$lock_npm" ]];  then gestor_node="npm";  instalar_node="npm ci --ignore-scripts"
+            else
+              echo "package.json en la raíz sin lockfile de npm ni de pnpm versionado: «Instalar dependencias (Node)» fallará."
+            fi
+          fi
+
+          contar() { if [[ -z "$1" ]]; then echo 0; else printf '%s\n' "$1" | wc -l; fi; }
+          marca() { if [[ -n "$1" ]]; then echo true; else echo false; fi; }
+          {
+            echo "python=$(marca "$py")"
+            echo "shell=$(marca "$sh")"
+            echo "workflows=$(marca "$wf")"
+            echo "node=$(marca "$nodo")"
+            echo "pruebas=$(marca "$pruebas")"
+            echo "gestor=$gestor"
+            echo "instalar=$instalar"
+            echo "gestor_node=$gestor_node"
+            echo "instalar_node=$instalar_node"
+          } >> "$GITHUB_OUTPUT"
+          echo "Python: $(contar "$py") · shell: $(contar "$sh") · workflows: $(contar "$wf") · archivos de prueba: $(contar "$pruebas") · Node: $(marca "$nodo") (${gestor_node:-ninguno})"
+          echo "Instalación de dependencias: ${instalar:-ninguna}"
+          echo "Instalación de dependencias (Node): ${instalar_node:-ninguna}"
+
+      - name: Python
+        if: steps.detectar.outputs.python == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Instalar uv o poetry (con hashes)
+        if: steps.detectar.outputs.python == 'true' && (steps.detectar.outputs.gestor == 'uv' || steps.detectar.outputs.gestor == 'poetry')
+        env:
+          GESTOR: ${{ steps.detectar.outputs.gestor }}
+        run: |
+          set -euo pipefail
+          # Herramientas del estándar: con hashes, cada una en su venv, desde los .txt
+          # que copia bootstrap-repo.sh. Solo un enlace por herramienta va al PATH:
+          # el python3 de su venv taparía al del sistema.
+          instalar() {
+            local req="$GITHUB_WORKSPACE/.github/herramientas-python/$1.txt"
+            if [[ ! -f "$req" ]]; then
+              echo "::error::Falta .github/herramientas-python/$1.txt ($1 fijado con hashes). Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+              exit 1
+            fi
+            python3 -m venv --clear "$RUNNER_TEMP/herramientas/$1"
+            "$RUNNER_TEMP/herramientas/$1/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"
+            mkdir -p "$RUNNER_TEMP/herramientas/bin"
+            ln -sf "$RUNNER_TEMP/herramientas/$1/bin/$2" "$RUNNER_TEMP/herramientas/bin/$2"
+          }
+          instalar "$GESTOR" "$GESTOR"
+          echo "$RUNNER_TEMP/herramientas/bin" >> "$GITHUB_PATH"
+
+      - name: Instalar dependencias
+        if: steps.detectar.outputs.python == 'true' && steps.detectar.outputs.instalar != ''
+        env:
+          INSTALAR: ${{ steps.detectar.outputs.instalar }}
+        run: |
+          set -euo pipefail
+          bash -c "$INSTALAR"
+
+      - name: Ruff (lint y formato)
+        if: steps.detectar.outputs.python == 'true'
+        run: |
+          set -euo pipefail
+          # Herramientas del estándar: con hashes, cada una en su venv, desde los .txt
+          # que copia bootstrap-repo.sh. Solo un enlace por herramienta va al PATH:
+          # el python3 de su venv taparía al del sistema.
+          instalar() {
+            local req="$GITHUB_WORKSPACE/.github/herramientas-python/$1.txt"
+            if [[ ! -f "$req" ]]; then
+              echo "::error::Falta .github/herramientas-python/$1.txt ($1 fijado con hashes). Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+              exit 1
+            fi
+            python3 -m venv --clear "$RUNNER_TEMP/herramientas/$1"
+            "$RUNNER_TEMP/herramientas/$1/bin/python" -m pip install --quiet --require-hashes --only-binary :all: -r "$req"
+            mkdir -p "$RUNNER_TEMP/herramientas/bin"
+            ln -sf "$RUNNER_TEMP/herramientas/$1/bin/$2" "$RUNNER_TEMP/herramientas/bin/$2"
+          }
+          instalar ruff ruff
+          export PATH="$RUNNER_TEMP/herramientas/bin:$PATH"
+          ruff check --extend-exclude .github .
+          ruff format --check --extend-exclude .github .
+
+      # Con uv o poetry las dependencias viven en el entorno que crea el gestor: pytest
+      # se instala y se ejecuta ahí, no con el pip del sistema (que no las ve y
+      # fallaría al importarlas). Medido: coverage no mide los directorios ocultos,
+      # así que los scripts copiados en .github/ no bajan el porcentaje.
+      - name: Pytest con cobertura mínima
+        if: steps.detectar.outputs.pruebas == 'true'
+        env:
+          GESTOR: ${{ steps.detectar.outputs.gestor }}
+        run: |
+          set -euo pipefail
+          # pytest y pytest-cov viven en el entorno del proyecto, que debe poder importar su
+          # código. Si ya los trae (los pide el consumidor, PIN-01) no se tocan; si no, se
+          # instalan con hashes desde pytest.txt (exige Python >= 3.10).
+          case "$GESTOR" in
+            uv)     prefijo=(uv run --no-sync) ;;
+            poetry) prefijo=(poetry run) ;;
+            *)      prefijo=() ;;
+          esac
+          if ! "${prefijo[@]}" python -c 'import pytest, pytest_cov' 2>/dev/null; then
+            req="$GITHUB_WORKSPACE/.github/herramientas-python/pytest.txt"
+            if [[ ! -f "$req" ]]; then
+              echo "::error::Falta .github/herramientas-python/pytest.txt (pytest fijado con hashes). Ejecute bootstrap-repo.sh para copiarlo desde 02-pipelines/config/herramientas-python/."
+              exit 1
+            fi
+            case "$GESTOR" in
+              uv)     uv pip install --quiet --require-hashes --only-binary :all: -r "$req" ;;
+              poetry) poetry run pip install --quiet --require-hashes --only-binary :all: -r "$req" ;;
+              *)      pip install --quiet --require-hashes --only-binary :all: -r "$req" ;;
+            esac
+          fi
+          # --cov-fail-under hace fallar pytest si no se alcanza el umbral.
+          "${prefijo[@]}" pytest --cov=. --cov-report=term --cov-fail-under="$COVERAGE_MIN" -q
+          echo "### Cobertura mínima exigida: $COVERAGE_MIN %" >> "$GITHUB_STEP_SUMMARY"
+
+      # shellcheck ya viene en el runner. Severidad warning: lo que rompe o
+      # puede romper, no el estilo.
+      - name: ShellCheck
+        if: steps.detectar.outputs.shell == 'true'
+        run: |
+          set -euo pipefail
+          git ls-files -z -- '*.sh' | xargs -0 shellcheck --severity=warning
+
+      # El repositorio se monta de solo lectura en una imagen de terceros, fijada
+      # por digest: actionlint solo lee.
+      - name: actionlint
+        if: steps.detectar.outputs.workflows == 'true'
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.7@sha256:887a259a5a534f3c4f36cb02dca341673c6089431057242cdc931e9f133147e9
+
+      # Node. Con pnpm, corepack se habilita ANTES de setup-node: la action lo necesita
+      # para encontrar pnpm y calcular la caché (mismo orden que ci-node-firebase.yml).
+      - name: Habilitar corepack (pnpm)
+        if: steps.detectar.outputs.node == 'true' && steps.detectar.outputs.gestor_node == 'pnpm'
+        run: |
+          set -euo pipefail
+          corepack enable
+
+      - name: Node.js con caché
+        if: steps.detectar.outputs.node == 'true' && steps.detectar.outputs.gestor_node != ''
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: ${{ steps.detectar.outputs.gestor_node }}
+
+      # El comando llega por `env:` y no interpolado en el script, como en Python.
+      # Lleva --ignore-scripts (ver la cabecera); lo fija el paso Detectar. Sin comando
+      # (package.json sin lockfile admitido) el paso falla con el motivo.
+      - name: Instalar dependencias (Node)
+        if: steps.detectar.outputs.node == 'true'
+        env:
+          INSTALAR_NODE: ${{ steps.detectar.outputs.instalar_node }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$INSTALAR_NODE" ]]; then
+            echo "::error::package.json en la raíz sin lockfile versionado: solo se admiten npm (package-lock.json) y pnpm (pnpm-lock.yaml). Versione el lockfile; con yarn, migre a pnpm o a npm."
+            exit 1
+          fi
+          bash -c "$INSTALAR_NODE"
+
+      # Cada nombre de NODE_SCRIPTS se comprueba contra package.json: los que no
+      # define se omiten (no todo proyecto tiene typecheck o build), pero si ninguno
+      # corre el paso falla. La variable se valida antes de usarla: es un valor
+      # editable por quien administra el repositorio y acaba en una orden de shell.
+      # `node -e` distingue ausente (3) de package.json ilegible (1): este último
+      # falla el paso, no se confunde con «no define el script».
+      - name: Scripts de Node
+        if: steps.detectar.outputs.node == 'true'
+        env:
+          GESTOR_NODE: ${{ steps.detectar.outputs.gestor_node }}
+        run: |
+          set -euo pipefail
+          # Cada nombre empieza por letra, dígito o «_»: un «-» inicial (`--help`, `-v`) lo
+          # tomaría node o npm como opción propia y saldría con 0 sin comprobar nada.
+          patron='^ *[A-Za-z0-9_][A-Za-z0-9:_-]*( +[A-Za-z0-9_][A-Za-z0-9:_-]*)* *$'
+          if [[ ! "$NODE_SCRIPTS" =~ $patron ]]; then
+            echo "::error::NODE_SCRIPTS solo admite nombres de script separados por espacios (letras, dígitos, «:», «_» y «-», sin «-» al inicio); revise vars.NODE_SCRIPTS."
+            exit 1
+          fi
+          read -ra nombres <<< "$NODE_SCRIPTS"
+          corridos=0
+          omitidos=0
+          for s in "${nombres[@]}"; do
+            rc=0
+            node -e 'const s = require("./package.json").scripts || {}; process.exit(Object.prototype.hasOwnProperty.call(s, process.argv[1]) ? 0 : 3)' -- "$s" || rc=$?
+            if [[ "$rc" -eq 3 ]]; then
+              echo "omitido: package.json no define $s"
+              omitidos=$((omitidos + 1))
+              continue
+            elif [[ "$rc" -ne 0 ]]; then
+              echo "::error::No se pudo leer package.json (node terminó con código $rc)."
+              exit 1
+            fi
+            echo "::group::$GESTOR_NODE run $s"
+            if [[ "$GESTOR_NODE" == "pnpm" ]]; then pnpm run "$s"; else npm run "$s"; fi
+            echo "::endgroup::"
+            corridos=$((corridos + 1))
+          done
+          echo "Scripts de Node: $corridos ejecutados, $omitidos omitidos"
+          if [[ "$corridos" -eq 0 ]]; then
+            echo "::error::Ningún script de NODE_SCRIPTS ($NODE_SCRIPTS) está definido en package.json: un proyecto Node que no ejecuta nada no está comprobado. Defina scripts (lint, typecheck, test, build) o fije vars.NODE_SCRIPTS con los que existan."
+            exit 1
+          fi
+
+      - name: Resumen
+        env:
+          PYTHON: ${{ steps.detectar.outputs.python }}
+          PRUEBAS: ${{ steps.detectar.outputs.pruebas }}
+          SHELL_SH: ${{ steps.detectar.outputs.shell }}
+          WORKFLOWS: ${{ steps.detectar.outputs.workflows }}
+          NODE: ${{ steps.detectar.outputs.node }}
+          GESTOR_NODE: ${{ steps.detectar.outputs.gestor_node }}
+        run: |
+          {
+            echo "### calidad (solo-ci)"
+            echo "- ruff: $PYTHON · pytest: $PRUEBAS · shellcheck: $SHELL_SH · actionlint: $WORKFLOWS"
+            if [[ "$NODE" == "true" ]]; then
+              echo "- node: $NODE (${GESTOR_NODE:-ninguno}) · scripts: ${NODE_SCRIPTS}"
+            else
+              echo "- node: false"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Fase 2 — seguridad-estatica (reusable; ruta local en el repo del proyecto).
+  # ---------------------------------------------------------------------------
+  seguridad-estatica:
+    name: seguridad-estatica
+    needs: preparar
+    permissions:
+      contents: read
+      # security-events: write solo lo usa el reusable cuando subir_sarif = true.
+      # Sin pull-requests: write (los escáneres no comentan en el PR).
+      # Sin pull-requests: el reusable desde 2.13 (Gitleaks como binario) no lo pide; requiere
+      # copiar este caller junto con _reusable-security.yml >= 2.13.
+      security-events: write
+      actions: read
+    uses: ./.github/workflows/_reusable-security.yml
+    with:
+      ruta: '.'
+      stack: auto
+      bloquear_en: ${{ vars.BLOQUEAR_EN || 'CRITICAL,HIGH' }}
+      subir_sarif: ${{ github.event.repository.visibility == 'public' || vars.GHAS_ENABLED == 'true' }}
+      # B2: requiere _reusable-security.yml >= 2.19
+      solo_docs: ${{ needs.preparar.outputs.solo_docs == 'true' }}
+    # Mínimo privilegio: solo el secreto que el reusable usa y declara en
+    # `on.workflow_call.secrets` (opcional). Nunca `secrets: inherit`.
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # compuerta-pr (D1): ÚNICO status check que exigen los rulesets de main.
+  # ---------------------------------------------------------------------------
+  compuerta-pr:
+    name: compuerta-pr
+    needs: [preparar, calidad, seguridad-estatica]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verificar resultados de calidad y seguridad-estatica
+        env:
+          R_CALIDAD: ${{ needs.calidad.result }}
+          R_SEGURIDAD: ${{ needs.seguridad-estatica.result }}
+          SOLO_DOCS: ${{ needs.preparar.outputs.solo_docs }}
+          EVENTO: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "calidad=$R_CALIDAD | seguridad-estatica=$R_SEGURIDAD | solo_docs=${SOLO_DOCS:-} | evento=${EVENTO:-}"
+          # seguridad-estatica tiene que terminar en success siempre: Gitleaks corre también en un PR solo de documentación.
+          if [[ "$R_SEGURIDAD" != "success" ]]; then
+            echo "::error::compuerta-pr bloqueada: seguridad-estatica terminó en $R_SEGURIDAD"
+            exit 1
+          fi
+          if [[ "$R_CALIDAD" == "success" ]]; then
+            echo "compuerta-pr: aprobada"; exit 0
+          fi
+          # «skipped» se acepta solo por la causa solo-docs y solo en pull_request; cualquier otro salto bloquea.
+          if [[ "$R_CALIDAD" == "skipped" && "${SOLO_DOCS:-}" == "true" && "${EVENTO:-}" == "pull_request" ]]; then
+            echo "::notice::calidad se saltó porque el PR solo cambia documentación (*.md, docs/**); Gitleaks sí corrió."
+            echo "compuerta-pr: aprobada (solo documentación)"; exit 0
+          fi
+          echo "::error::compuerta-pr bloqueada: calidad terminó en $R_CALIDAD"
+          exit 1
