@@ -619,7 +619,7 @@ jobs:
       - name: Checkov
         id: checkov_iac
         if: ${{ !cancelled() && needs.preparar.outputs.hay_iac == 'true' }}
-        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # master @ 2026-12-01 (tag v12.3150.0, checkov 3.4.14)
+        uses: bridgecrewio/checkov-action@172e92467db810283fc976574dcdd08a704bc432 # master @ 2026-12-01 (tag v12.3150.0, checkov 3.4.14)
         with:
           directory: ${{ inputs.ruta }}
           # github_actions NO va aquí: lo analiza el paso «Checkov sobre .github/workflows» de este job, que corre siempre y sobre
