@@ -6,3 +6,9 @@ packages:
 minimumReleaseAge: 10080
 blockExoticSubdeps: true
 trustPolicy: no-downgrade
+allowBuilds:
+  esbuild: false
+
+# Mitigación de CVE en minimatch transitivo de typescript-eslint
+overrides:
+  'minimatch@>=10 <11.0.1': 11.0.8

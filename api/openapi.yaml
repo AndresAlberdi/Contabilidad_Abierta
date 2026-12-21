@@ -304,7 +304,8 @@ components:
   schemas:
     Cuenta:
       type: object
-      required: [id, codigo, nombre, nivel, naturaleza, saldo_normal, imputable, clasificacion_eeff, activa]
+      required:
+        [id, codigo, nombre, nivel, naturaleza, saldo_normal, imputable, clasificacion_eeff, activa]
       properties:
         id:
           type: string
@@ -459,7 +460,15 @@ components:
           minItems: 1
           items:
             type: object
-            required: [origen_registro_id, origen_instancia_id, origen_huella_cierre, fecha_contable, glosa, lineas]
+            required:
+              [
+                origen_registro_id,
+                origen_instancia_id,
+                origen_huella_cierre,
+                fecha_contable,
+                glosa,
+                lineas,
+              ]
             properties:
               origen_registro_id:
                 type: string

@@ -2,3 +2,7 @@ pnpm-lock.yaml
 coverage/
 dist/
 .security-reports/
+.github/
+.claude/
+.devsecops.yml
+.pre-commit-config.yaml
