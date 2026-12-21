@@ -2,14 +2,20 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import {
   calcularBalanceGeneral,
+  calcularEstadoEvolucionPatrimonio,
+  calcularEstadoFlujosEfectivo,
   calcularEstadoResultados,
   calcularSumasYSaldos,
+  conciliarExtractoBancario,
   construirContraasiento,
+  parsearExtractoBancarioCsv,
   validarAsiento,
 } from '@ca/nucleo-contable';
 import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
 import {
   calcularAjusteDiferenciaCambio,
+  calcularAjusteInflacionNc3,
+  calcularDepreciacionPeriodo,
   calcularRetencionCompraSinFactura,
   filaRcvCompraSchema,
   filaRcvVentaSchema,
@@ -406,6 +412,130 @@ export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
       .type('text/csv; charset=utf-8')
       .header('Content-Disposition', `attachment; filename="rcv-${cuerpo.libro}.csv"`)
       .send(csv);
+  });
+
+  app.post('/v1/reportes/flujo-efectivo', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        moneda: z.string().length(3).optional(),
+        resultado_neto: z.string(),
+        depreciacion_amortizacion: z.string(),
+        otras_partidas_no_monetarias: z.string().optional(),
+        variacion_cuentas_por_cobrar: z.string(),
+        variacion_inventarios: z.string(),
+        variacion_cuentas_por_pagar: z.string(),
+        variacion_otras_operativas: z.string().optional(),
+        compra_activos_fijos: z.string().optional(),
+        venta_activos_fijos: z.string().optional(),
+        aportes_capital_efectivo: z.string().optional(),
+        prestamos_obtenidos: z.string().optional(),
+        pago_prestamos: z.string().optional(),
+        dividendos_pagados: z.string().optional(),
+        efectivo_inicial: z.string(),
+        efectivo_final_libros: z.string(),
+      })
+      .parse(req.body);
+    return calcularEstadoFlujosEfectivo(cuerpo);
+  });
+
+  app.post('/v1/reportes/evolucion-patrimonio', async (req) => {
+    await extraerContexto(req);
+    const compSchema = z.object({
+      capital_social: z.string(),
+      aportes_por_capitalizar: z.string(),
+      ajuste_capital: z.string(),
+      reserva_legal: z.string(),
+      otras_reservas: z.string(),
+      resultados_acumulados: z.string(),
+      resultado_gestion: z.string(),
+    });
+    const cuerpo = z
+      .object({
+        moneda: z.string().length(3).optional(),
+        saldo_inicial: compSchema,
+        aportes_capital: z.string().optional(),
+        ajuste_nc3_capital: z.string().optional(),
+        ajuste_nc3_reservas: z.string().optional(),
+        constitucion_reserva_legal: z.string().optional(),
+        dividendos_distribuidos: z.string().optional(),
+        resultado_gestion: z.string(),
+      })
+      .parse(req.body);
+    return calcularEstadoEvolucionPatrimonio(cuerpo);
+  });
+
+  app.post('/v1/conciliacion/bancaria', async (req) => {
+    await extraerContexto(req);
+    const movSchema = z.object({
+      id: z.string().min(1),
+      fecha: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      referencia: z.string(),
+      descripcion: z.string(),
+      monto: z.string(),
+    });
+    const cuerpo = z
+      .object({
+        movimientos_libros: z.array(movSchema),
+        extracto_csv: z.string().min(1),
+        tolerancia_dias: z.number().int().min(0).max(30).default(3),
+      })
+      .parse(req.body);
+    const banco = parsearExtractoBancarioCsv(cuerpo.extracto_csv);
+    return conciliarExtractoBancario(cuerpo.movimientos_libros, banco, cuerpo.tolerancia_dias);
+  });
+
+  app.post('/v1/bo/nc3-ufv', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        ufv_inicial: z.string(),
+        ufv_final: z.string(),
+        aplicar_nc3: z.boolean(),
+        partidas: z.array(
+          z.object({
+            cuenta_codigo: z.string().min(1),
+            cuenta_nombre: z.string().min(1),
+            tipo: z.enum(['activo_no_monetario', 'capital', 'reservas']),
+            valor_libros: z.string(),
+          }),
+        ),
+      })
+      .parse(req.body);
+    return calcularAjusteInflacionNc3(
+      cuerpo.partidas,
+      cuerpo.ufv_inicial,
+      cuerpo.ufv_final,
+      cuerpo.aplicar_nc3,
+    );
+  });
+
+  app.post('/v1/bo/activos-fijos/depreciacion', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        meses: z.number().int().min(1).max(12),
+        activos: z.array(
+          z.object({
+            codigo: z.string().min(1),
+            descripcion: z.string().min(1),
+            clase: z.enum([
+              'edificaciones',
+              'muebles_enseres',
+              'maquinaria',
+              'equipos_instalaciones',
+              'vehiculos',
+              'equipos_computacion',
+              'herramientas',
+            ]),
+            valor_actualizado: z.string(),
+            depreciacion_acumulada_previa: z.string(),
+            valor_residual: z.string().optional(),
+          }),
+        ),
+      })
+      .parse(req.body);
+    return calcularDepreciacionPeriodo(cuerpo.activos, cuerpo.meses);
   });
 
   return app;

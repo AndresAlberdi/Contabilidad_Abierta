@@ -460,4 +460,104 @@ describe('API Contabilidad Abierta (/salud y /v1)', () => {
     expect(rcv.headers['content-type']).toContain('text/csv');
     expect(rcv.body).toContain('Cliente Demo');
   });
+
+  it('expone endpoints avanzados de Fase 3 (Flujo de Efectivo, Patrimonio, Conciliación, NC 3 y Activos Fijos)', async () => {
+    const app = construirAppPrueba();
+    const headers = {
+      authorization: 'Bearer token-valido',
+      'x-empresa-id': EMPRESA_ID,
+    };
+
+    const fe = await app.inject({
+      method: 'POST',
+      url: '/v1/reportes/flujo-efectivo',
+      headers,
+      payload: {
+        resultado_neto: '1000.00',
+        depreciacion_amortizacion: '200.00',
+        variacion_cuentas_por_cobrar: '0.00',
+        variacion_inventarios: '0.00',
+        variacion_cuentas_por_pagar: '0.00',
+        efectivo_inicial: '5000.00',
+        efectivo_final_libros: '6200.00',
+      },
+    });
+    expect(fe.statusCode).toBe(200);
+    expect(fe.json().cuadrado).toBe(true);
+
+    const eep = await app.inject({
+      method: 'POST',
+      url: '/v1/reportes/evolucion-patrimonio',
+      headers,
+      payload: {
+        saldo_inicial: {
+          capital_social: '50000.00',
+          aportes_por_capitalizar: '0.00',
+          ajuste_capital: '0.00',
+          reserva_legal: '0.00',
+          otras_reservas: '0.00',
+          resultados_acumulados: '0.00',
+          resultado_gestion: '0.00',
+        },
+        resultado_gestion: '5000.00',
+      },
+    });
+    expect(eep.statusCode).toBe(200);
+    expect(eep.json().saldo_final.total).toBe('55000.00');
+
+    const conc = await app.inject({
+      method: 'POST',
+      url: '/v1/conciliacion/bancaria',
+      headers,
+      payload: {
+        movimientos_libros: [
+          { id: 'l1', fecha: '2026-01-10', referencia: 'D1', descripcion: 'Dep', monto: '500.00' },
+        ],
+        extracto_csv: 'FECHA;REF;DESC;DEBITO;CREDITO\n10/01/2026;D1;Dep;0;500.00',
+      },
+    });
+    expect(conc.statusCode).toBe(200);
+    expect(conc.json().conciliados).toHaveLength(1);
+
+    const nc3 = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/nc3-ufv',
+      headers,
+      payload: {
+        ufv_inicial: '2.50000',
+        ufv_final: '2.55000',
+        aplicar_nc3: true,
+        partidas: [
+          {
+            cuenta_codigo: '1.2.3.07',
+            cuenta_nombre: 'Equipos',
+            tipo: 'activo_no_monetario',
+            valor_libros: '1000.00',
+          },
+        ],
+      },
+    });
+    expect(nc3.statusCode).toBe(200);
+    expect(nc3.json().aitb_acreedor).toBe('20.00');
+
+    const dep = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/activos-fijos/depreciacion',
+      headers,
+      payload: {
+        meses: 1,
+        activos: [
+          {
+            codigo: 'AF-1',
+            descripcion: 'Equipo',
+            clase: 'equipos_computacion',
+            valor_actualizado: '12000.00',
+            depreciacion_acumulada_previa: '0.00',
+          },
+        ],
+      },
+    });
+    expect(dep.statusCode).toBe(200);
+    expect(dep.json().total_depreciacion).toBe('250.00');
+  });
 });
