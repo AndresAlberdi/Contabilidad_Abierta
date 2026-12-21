@@ -12,6 +12,7 @@ export default defineConfig({
         import.meta.dirname,
         'packages/conector-gobernanza/src/index.ts',
       ),
+      '@ca/paquete-bo': path.resolve(import.meta.dirname, 'packages/paquete-bo/src/index.ts'),
     },
   },
   test: {

@@ -10,6 +10,7 @@
   "dependencies": {
     "@ca/conector-gobernanza": "workspace:*",
     "@ca/nucleo-contable": "workspace:*",
+    "@ca/paquete-bo": "workspace:*",
     "fastify": "^5.12.8",
     "jose": "6.2.18",
     "pg": "^8.23.1",

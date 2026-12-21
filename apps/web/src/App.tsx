@@ -9,6 +9,11 @@ import {
 } from '@ca/nucleo-contable';
 import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
 import {
+  calcularConciliacionIue,
+  calcularRetencionCompraSinFactura,
+  liquidarMesIvaIt,
+} from '@ca/paquete-bo';
+import {
   ASIENTOS_INICIALES_DEMO,
   EMPRESAS_DEMO,
   LOTE_GOBERNANZA_EJEMPLO,
@@ -17,7 +22,7 @@ import {
   type AsientoUi,
 } from './datos-demo.js';
 
-type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff';
+type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal';
 
 export function App() {
   const [empresaId, setEmpresaId] = useState(EMPRESAS_DEMO[0]!.id);
@@ -35,6 +40,11 @@ export function App() {
 
   // Lote JSON editable de Gobernanza_Contable
   const [loteJson, setLoteJson] = useState(() => JSON.stringify(LOTE_GOBERNANZA_EJEMPLO, null, 2));
+
+  // Calculadora fiscal Bolivia (retenciones)
+  const [retImporte, setRetImporte] = useState('1000.00');
+  const [retTipo, setRetTipo] = useState<'bienes' | 'servicios'>('servicios');
+  const [retAsume, setRetAsume] = useState(false);
 
   const cuentasPorId = useMemo(() => new Map(PLAN_CUENTAS_DEMO.map((c) => [c.id, c])), []);
 
@@ -222,6 +232,7 @@ export function App() {
             ['gobernanza', 'Ingesta Gobernanza'],
             ['sumas', 'Sumas y Saldos'],
             ['eeff', 'Estados Financieros'],
+            ['fiscal', 'Fiscal Bolivia (SIAT)'],
           ] as const
         ).map(([id, etiqueta]) => (
           <button
@@ -554,6 +565,121 @@ export function App() {
             </section>
           </div>
         )}
+
+        {pestana === 'fiscal' &&
+          (() => {
+            const retRes = (() => {
+              try {
+                return calcularRetencionCompraSinFactura(
+                  retImporte,
+                  retTipo,
+                  retAsume,
+                  '2026-01-31',
+                );
+              } catch {
+                return null;
+              }
+            })();
+            const liqMes = liquidarMesIvaIt({
+              fecha_cierre: '2026-01-31',
+              debito_fiscal_iva: '1300.00',
+              credito_fiscal_iva: '130.00',
+              ingresos_gravados_it: '10000.00',
+              saldo_iue_por_compensar: '0.00',
+            });
+            const concIue = calcularConciliacionIue(
+              estadoResultados.resultado_antes_iue,
+              estadoResultados.gastos_no_deducibles_iue,
+            );
+            return (
+              <div className="grid-2">
+                <section className="tarjeta">
+                  <h2>Retenciones por Compras sin Factura (DS 24051)</h2>
+                  <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
+                    Parámetros marcados <code>verificado = false</code> hasta validación de CPA.
+                  </p>
+                  <div style={{ display: 'grid', gap: '0.6rem', marginBottom: '0.85rem' }}>
+                    <input
+                      className="campo"
+                      value={retImporte}
+                      onChange={(e) => setRetImporte(e.target.value)}
+                      placeholder="Importe en BOB"
+                    />
+                    <select
+                      className="campo"
+                      value={retTipo}
+                      onChange={(e) => setRetTipo(e.target.value as 'bienes' | 'servicios')}
+                    >
+                      <option value="bienes">Bienes (IUE 5% + IT 3% = 8%)</option>
+                      <option value="servicios">Servicios (IUE 12,5% + IT 3% = 15,5%)</option>
+                    </select>
+                    <label style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={retAsume}
+                        onChange={(e) => setRetAsume(e.target.checked)}
+                      />
+                      Empresa asume el impuesto (gross-up)
+                    </label>
+                  </div>
+                  {retRes && (
+                    <table className="tabla">
+                      <tbody>
+                        <tr>
+                          <td>Monto Bruto</td>
+                          <td className="num">{retRes.monto_bruto}</td>
+                        </tr>
+                        <tr>
+                          <td>Retención IUE</td>
+                          <td className="num">{retRes.retencion_iue}</td>
+                        </tr>
+                        <tr>
+                          <td>Retención IT</td>
+                          <td className="num">{retRes.retencion_it}</td>
+                        </tr>
+                        <tr>
+                          <td>
+                            <strong>Líquido Pagable</strong>
+                          </td>
+                          <td className="num">
+                            <strong>{retRes.liquido_pagable}</strong>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  )}
+                </section>
+
+                <section className="tarjeta">
+                  <h2>Liquidación Mensual IVA/IT y Conciliación IUE</h2>
+                  <table className="tabla">
+                    <tbody>
+                      <tr>
+                        <td>IVA por Pagar (estimado período)</td>
+                        <td className="num">{liqMes.iva_por_pagar}</td>
+                      </tr>
+                      <tr>
+                        <td>IT 3% por Pagar</td>
+                        <td className="num">{liqMes.it_por_pagar}</td>
+                      </tr>
+                      <tr>
+                        <td>Utilidad Neta Imponible (IUE)</td>
+                        <td className="num">{concIue.utilidad_neta_imponible}</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <strong>IUE Determinado (25%)</strong>
+                        </td>
+                        <td className="num">
+                          <strong>{concIue.iue_determinado}</strong>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </section>
+              </div>
+            );
+          })()}
       </main>
     </div>
   );
