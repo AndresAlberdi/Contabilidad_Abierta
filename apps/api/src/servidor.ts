@@ -8,6 +8,15 @@ import {
   validarAsiento,
 } from '@ca/nucleo-contable';
 import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
+import {
+  calcularAjusteDiferenciaCambio,
+  calcularRetencionCompraSinFactura,
+  filaRcvCompraSchema,
+  filaRcvVentaSchema,
+  generarRegistroComprasCsv,
+  generarRegistroVentasCsv,
+  liquidarMesIvaIt,
+} from '@ca/paquete-bo';
 import type { RepositorioContable } from './repositorio.js';
 
 export type EjecutorEmpresa = <T>(
@@ -316,6 +325,87 @@ export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
       ]);
       return calcularEstadoResultados(cuentas, movs, 'BOB');
     });
+  });
+
+  app.post('/v1/bo/retenciones/calcular', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        importe: z.string(),
+        tipo_operacion: z.enum(['bienes', 'servicios']),
+        empresa_asume_impuesto: z.boolean().default(false),
+        fecha: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      })
+      .parse(req.body);
+    return calcularRetencionCompraSinFactura(
+      cuerpo.importe,
+      cuerpo.tipo_operacion,
+      cuerpo.empresa_asume_impuesto,
+      cuerpo.fecha,
+    );
+  });
+
+  app.post('/v1/bo/liquidacion-mensual', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        fecha_cierre: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+        debito_fiscal_iva: z.string(),
+        credito_fiscal_iva: z.string(),
+        saldo_credito_anterior: z.string().optional(),
+        ufv_anterior: z.string().optional(),
+        ufv_actual: z.string().optional(),
+        ingresos_gravados_it: z.string(),
+        saldo_iue_por_compensar: z.string().optional(),
+      })
+      .parse(req.body);
+    return liquidarMesIvaIt(cuerpo);
+  });
+
+  app.post('/v1/bo/diferencia-cambio', async (req) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        tipo_cambio_cierre: z.string(),
+        partidas: z.array(
+          z.object({
+            cuenta_codigo: z.string().min(1),
+            cuenta_nombre: z.string().min(1),
+            saldo_normal: z.enum(['deudor', 'acreedor']),
+            moneda_original: z.string().length(3),
+            saldo_original: z.string(),
+            saldo_funcional_libros: z.string(),
+          }),
+        ),
+      })
+      .parse(req.body);
+    return calcularAjusteDiferenciaCambio(cuerpo.partidas, cuerpo.tipo_cambio_cierre);
+  });
+
+  app.post('/v1/bo/rcv/exportar', async (req, reply) => {
+    await extraerContexto(req);
+    const cuerpo = z
+      .discriminatedUnion('libro', [
+        z.object({
+          libro: z.literal('compras'),
+          filas: z.array(filaRcvCompraSchema),
+        }),
+        z.object({
+          libro: z.literal('ventas'),
+          filas: z.array(filaRcvVentaSchema),
+        }),
+      ])
+      .parse(req.body);
+
+    const csv =
+      cuerpo.libro === 'compras'
+        ? generarRegistroComprasCsv(cuerpo.filas)
+        : generarRegistroVentasCsv(cuerpo.filas);
+
+    return reply
+      .type('text/csv; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="rcv-${cuerpo.libro}.csv"`)
+      .send(csv);
   });
 
   return app;

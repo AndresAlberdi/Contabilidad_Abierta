@@ -7,7 +7,8 @@
     "baseUrl": ".",
     "paths": {
       "@ca/nucleo-contable": ["packages/nucleo-contable/src/index.ts"],
-      "@ca/conector-gobernanza": ["packages/conector-gobernanza/src/index.ts"]
+      "@ca/conector-gobernanza": ["packages/conector-gobernanza/src/index.ts"],
+      "@ca/paquete-bo": ["packages/paquete-bo/src/index.ts"]
     }
   },
   "include": [

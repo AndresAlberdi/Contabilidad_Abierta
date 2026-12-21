@@ -47,6 +47,9 @@ importers:
       '@ca/nucleo-contable':
         specifier: workspace:*
         version: link:../../packages/nucleo-contable
+      '@ca/paquete-bo':
+        specifier: workspace:*
+        version: link:../../packages/paquete-bo
       fastify:
         specifier: ^5.12.8
         version: 5.12.9
@@ -68,6 +71,9 @@ importers:
       '@ca/nucleo-contable':
         specifier: workspace:*
         version: link:../../packages/nucleo-contable
+      '@ca/paquete-bo':
+        specifier: workspace:*
+        version: link:../../packages/paquete-bo
       react:
         specifier: ^19.1.0
         version: 19.3.1
@@ -102,6 +108,18 @@ importers:
       decimal.js:
         specifier: ^10.5.0
         version: 10.6.0
+
+  packages/paquete-bo:
+    dependencies:
+      '@ca/nucleo-contable':
+        specifier: workspace:*
+        version: link:../nucleo-contable
+      decimal.js:
+        specifier: ^10.5.0
+        version: 10.6.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
 packages:
 

@@ -376,4 +376,88 @@ describe('API Contabilidad Abierta (/salud y /v1)', () => {
     });
     expect(descuadrado.statusCode).toBe(422);
   });
+
+  it('expone endpoints fiscales de Bolivia (/v1/bo/*): retenciones, liquidación, diferencia de cambio y RCV CSV', async () => {
+    const app = construirAppPrueba();
+    const headers = {
+      authorization: 'Bearer token-valido',
+      'x-empresa-id': EMPRESA_ID,
+    };
+
+    const ret = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/retenciones/calcular',
+      headers,
+      payload: {
+        importe: '1000.00',
+        tipo_operacion: 'bienes',
+        empresa_asume_impuesto: false,
+        fecha: '2026-01-15',
+      },
+    });
+    expect(ret.statusCode).toBe(200);
+    expect(ret.json().total_retenciones).toBe('80.00');
+
+    const liq = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/liquidacion-mensual',
+      headers,
+      payload: {
+        fecha_cierre: '2026-01-31',
+        debito_fiscal_iva: '1300.00',
+        credito_fiscal_iva: '300.00',
+        ingresos_gravados_it: '10000.00',
+        saldo_iue_por_compensar: '100.00',
+      },
+    });
+    expect(liq.statusCode).toBe(200);
+    expect(liq.json().iva_por_pagar).toBe('1000.00');
+    expect(liq.json().it_por_pagar).toBe('200.00');
+
+    const fx = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/diferencia-cambio',
+      headers,
+      payload: {
+        tipo_cambio_cierre: '7.00',
+        partidas: [
+          {
+            cuenta_codigo: '1.1.1.05',
+            cuenta_nombre: 'Bancos USD',
+            saldo_normal: 'deudor',
+            moneda_original: 'USD',
+            saldo_original: '100.00',
+            saldo_funcional_libros: '696.00',
+          },
+        ],
+      },
+    });
+    expect(fx.statusCode).toBe(200);
+    expect(fx.json().ganancia_total).toBe('4.00');
+
+    const rcv = await app.inject({
+      method: 'POST',
+      url: '/v1/bo/rcv/exportar',
+      headers,
+      payload: {
+        libro: 'ventas',
+        filas: [
+          {
+            fecha_factura: '2026-01-15',
+            numero_factura: '1',
+            codigo_autorizacion: 'CUF-001',
+            nit_ci_cliente: '102030',
+            nombre_razon_social: 'Cliente Demo',
+            importe_total: '1000.00',
+            importe_base_df: '1000.00',
+            debito_fiscal: '130.00',
+            estado: 'V',
+          },
+        ],
+      },
+    });
+    expect(rcv.statusCode).toBe(200);
+    expect(rcv.headers['content-type']).toContain('text/csv');
+    expect(rcv.body).toContain('Cliente Demo');
+  });
 });
