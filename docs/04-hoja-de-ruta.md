@@ -1,7 +1,8 @@
 # 04 — Hoja de Ruta
 
 ## Fase 0 — Diseño y cimientos (Actual)
-- [x] Análisis de factibilidad, comparativa OSS y definición de arquitectura híbrida *Always Free*.
+
+- [x] Análisis de factibilidad, comparativa OSS y definición de arquitectura híbrida _Always Free_.
 - [x] Inicialización del repositorio Apache-2.0 (`Contabilidad_Abierta`).
 - [x] Documentación base (`docs/01` a `docs/04`) y `CLAUDE.md`.
 - [x] Esquema inicial PostgreSQL 16 (`db/migrations/0001_esquema_base.sql`) con RLS e invariantes contables.
@@ -13,16 +14,18 @@
 **Criterio de salida:** `verificar_invariantes.sql` en verde sobre PostgreSQL 16 limpio y pipeline CI bloqueando PRs sin pasar calidad, seguridad estática ni pruebas de invariantes.
 
 ## Fase 1 — Núcleo Contable MVP + Conector `Gobernanza_Contable`
+
 - `packages/contrato`: generación automática de tipos desde `api/openapi.yaml`.
 - `packages/nucleo-contable`: motor puro sin E/S (validación de partida doble, aritmética `decimal.js`, generación de contraasientos, cálculo de saldos y mayores).
 - `packages/conector-gobernanza`: ingesta idempotente de `registro_unificado` + `registro_linea` (API JSON y CSV ISO 21378), conservación de `origen_huella_cierre` y mapeo configurable de cuentas.
 - `apps/api`: Fastify + `pg.Pool` + `enTransaccionDeEmpresa` (RLS), autenticación Identity Platform, rutas `/v1` de plan de cuentas, períodos, asientos, reversión, ingesta de gobernanza y reportes base (Diario, Mayor, Sumas y Saldos, Balance General, Estado de Resultados).
 - `apps/web`: interfaz contable inicial (React + Vite + TanStack Query).
-- Despliegue piloto *Always Free* (Cloud Run + Neon/Supabase Free + Firebase Hosting).
+- Despliegue piloto _Always Free_ (Cloud Run + Neon/Supabase Free + Firebase Hosting).
 
 **Criterio de salida:** Una empresa piloto en Bolivia puede registrar asientos manuales, importar lotes desde `Gobernanza_Contable` con trazabilidad verificable hasta `huella_cierre`, cerrar un período mensual y emitir Balance General y Estado de Resultados cuadrados al centavo.
 
 ## Fase 2 — Fiscal Bolivia y Multimoneda
+
 - `packages/paquete-bo`: reglas IVA/IT/IUE/retenciones con fecha de vigencia (incl. preparación para Ley 1733).
 - Libros auxiliares **RCV (Registro de Compras y Ventas)** con exportación compatible con **SIAT**.
 - Liquidación mensual asistida de IVA e IT (y compensación IUE/IT).
@@ -30,6 +33,7 @@
 - Exportación PDF y XLSX profesional (`ExcelJS` + `Typst`/`PDFKit`).
 
 ## Fase 3 — Contabilidad Profesional Avanzada
+
 - Estado de Flujos de Efectivo (NIC 7), Estado de Evolución del Patrimonio y Notas estructuradas a los EEFF.
 - Motor **UFV / AITB (NC 3)** parametrizable por gestión.
 - Conciliación bancaria con importadores CSV/OFX para bancos bolivianos (BNB, Mercantil, BCP, Bisa, Unión).
@@ -37,6 +41,7 @@
 - Módulo de activos fijos y depreciación (anexo DS 24051).
 
 ## Fase 4 — Escalamiento Corporativo
+
 - Inventarios valorados (CPP / PEPS, NIC 2).
 - Presupuestos vs. ejecutado.
 - Consolidación multiempresa (grupos empresariales y eliminaciones intercompañía).

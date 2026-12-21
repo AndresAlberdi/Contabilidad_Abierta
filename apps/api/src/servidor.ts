@@ -1,0 +1,322 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import {
+  calcularBalanceGeneral,
+  calcularEstadoResultados,
+  calcularSumasYSaldos,
+  construirContraasiento,
+  validarAsiento,
+} from '@ca/nucleo-contable';
+import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
+import type { RepositorioContable } from './repositorio.js';
+
+export type EjecutorEmpresa = <T>(
+  empresaId: string,
+  usuarioSub: string,
+  fn: (repo: RepositorioContable) => Promise<T>,
+) => Promise<T>;
+
+export type VerificadorIdentidad = (authorizationHeader: string | undefined) => Promise<string>;
+
+export interface OpcionesServidor {
+  ejecutarEnEmpresa: EjecutorEmpresa;
+  verificarIdentidad: VerificadorIdentidad;
+  version?: string;
+}
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const nuevaCuentaSchema = z.object({
+  codigo: z.string().min(1),
+  padre_id: z.string().regex(UUID_REGEX).nullable().optional(),
+  nombre: z.string().min(1),
+  nivel: z.number().int().min(1).max(6),
+  naturaleza: z.enum([
+    'activo',
+    'pasivo',
+    'patrimonio',
+    'ingreso',
+    'costo',
+    'gasto',
+    'orden_deudora',
+    'orden_acreedora',
+  ]),
+  saldo_normal: z.enum(['deudor', 'acreedor']),
+  imputable: z.boolean(),
+  clasificacion_eeff: z.string().min(1),
+});
+
+const nuevoPeriodoSchema = z.object({
+  gestion: z.number().int().min(2000).max(2100),
+  mes: z.number().int().min(1).max(12),
+  fecha_inicio: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  fecha_fin: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+});
+
+const nuevoAsientoSchema = z.object({
+  periodo_id: z.string().regex(UUID_REGEX),
+  tipo: z.enum(['diario', 'ingreso', 'egreso', 'traspaso', 'apertura', 'ajuste', 'cierre']),
+  fecha_contable: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  glosa: z.string().min(1),
+  moneda_transaccion: z.string().length(3).default('BOB'),
+  tipo_cambio: z.string().default('1'),
+  confirmar: z.boolean().default(false),
+  lineas: z
+    .array(
+      z.object({
+        cuenta_id: z.string().regex(UUID_REGEX),
+        centro_costo_id: z.string().regex(UUID_REGEX).nullable().optional(),
+        descripcion: z.string().nullable().optional(),
+        debe_funcional: z.string(),
+        haber_funcional: z.string(),
+      }),
+    )
+    .min(2),
+});
+
+const reversionSchema = z.object({
+  periodo_id: z.string().regex(UUID_REGEX),
+  fecha_contable: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  glosa: z.string().min(1),
+});
+
+export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
+  const app = Fastify({ logger: false });
+  const version = opciones.version ?? '0.1.0';
+
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Referrer-Policy', 'no-referrer');
+    reply.header('Cache-Control', 'no-store');
+    return payload;
+  });
+
+  app.setErrorHandler((error, _req, reply) => {
+    if (error instanceof z.ZodError) {
+      return reply.status(400).type('application/problem+json').send({
+        type: 'about:blank',
+        title: 'Datos de entrada inválidos',
+        status: 400,
+        detalles: error.issues,
+      });
+    }
+    const statusCode =
+      typeof (error as { statusCode?: unknown }).statusCode === 'number'
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+    const mensaje =
+      statusCode >= 500
+        ? 'Error interno del servidor'
+        : error instanceof Error
+          ? error.message
+          : 'Error en la solicitud';
+    return reply.status(statusCode).type('application/problem+json').send({
+      type: 'about:blank',
+      title: mensaje,
+      status: statusCode,
+    });
+  });
+
+  app.get('/salud', async () => ({ estado: 'ok', version }));
+
+  async function extraerContexto(req: {
+    headers: Record<string, string | string[] | undefined>;
+  }): Promise<{ empresaId: string; usuarioSub: string }> {
+    const auth =
+      typeof req.headers.authorization === 'string' ? req.headers.authorization : undefined;
+    const usuarioSub = await opciones.verificarIdentidad(auth);
+    const empresaHeader = req.headers['x-empresa-id'];
+    const empresaId = typeof empresaHeader === 'string' ? empresaHeader : '';
+    if (!UUID_REGEX.test(empresaId)) {
+      throw Object.assign(new Error('Cabecera X-Empresa-Id inválida o ausente'), {
+        statusCode: 400,
+      });
+    }
+    return { empresaId, usuarioSub };
+  }
+
+  app.get('/v1/plan-cuentas', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) => repo.listarCuentas());
+  });
+
+  app.post('/v1/plan-cuentas', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const cuerpo = nuevaCuentaSchema.parse(req.body);
+    const cuenta = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
+      repo.crearCuenta(cuerpo),
+    );
+    return reply.status(201).send(cuenta);
+  });
+
+  app.post('/v1/plan-cuentas/clonar-bolivia', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const insertadas = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
+      repo.clonarPlanBolivia(),
+    );
+    return reply.status(201).send({ pais: 'BO', cuentas_insertadas: insertadas });
+  });
+
+  app.get('/v1/periodos', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) => repo.listarPeriodos());
+  });
+
+  app.post('/v1/periodos', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const cuerpo = nuevoPeriodoSchema.parse(req.body);
+    const periodo = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
+      repo.crearPeriodo(cuerpo),
+    );
+    return reply.status(201).send(periodo);
+  });
+
+  app.post('/v1/periodos/:periodoId/cerrar', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const { periodoId } = req.params as { periodoId: string };
+    const cerrado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
+      repo.cerrarPeriodo(periodoId, usuarioSub),
+    );
+    if (!cerrado) {
+      return reply.status(404).type('application/problem+json').send({
+        title: 'Período contable no encontrado',
+        status: 404,
+      });
+    }
+    return cerrado;
+  });
+
+  app.get('/v1/asientos', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const q = req.query as { desde?: string; hasta?: string };
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
+      repo.listarAsientos(q.desde, q.hasta),
+    );
+  });
+
+  app.post('/v1/asientos', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const cuerpo = nuevoAsientoSchema.parse(req.body);
+
+    const asiento = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
+      const periodo = periodos.find((p) => p.id === cuerpo.periodo_id);
+      if (!periodo) {
+        throw Object.assign(new Error('Período contable no encontrado'), { statusCode: 404 });
+      }
+      const validacion = validarAsiento(cuerpo, periodo, new Map(cuentas.map((c) => [c.id, c])));
+      if (!validacion.valido) {
+        throw Object.assign(new Error(validacion.errores.join('; ')), { statusCode: 422 });
+      }
+      return repo.crearAsiento(cuerpo, cuerpo.confirmar, usuarioSub);
+    });
+
+    return reply.status(201).send(asiento);
+  });
+
+  app.post('/v1/asientos/:asientoId/reversion', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const { asientoId } = req.params as { asientoId: string };
+    const cuerpo = reversionSchema.parse(req.body);
+
+    const contraasiento = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const original = await repo.obtenerAsiento(asientoId);
+      if (!original) {
+        throw Object.assign(new Error('Asiento original no encontrado'), { statusCode: 404 });
+      }
+      if (original.estado !== 'confirmado') {
+        throw Object.assign(new Error('Solo se pueden revertir asientos en estado confirmado'), {
+          statusCode: 422,
+        });
+      }
+      const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
+      const periodo = periodos.find((p) => p.id === cuerpo.periodo_id);
+      if (!periodo) {
+        throw Object.assign(new Error('Período contable de reversión no encontrado'), {
+          statusCode: 404,
+        });
+      }
+      const entradaRev = construirContraasiento(
+        original,
+        cuerpo.periodo_id,
+        cuerpo.fecha_contable,
+        cuerpo.glosa,
+      );
+      const validacion = validarAsiento(
+        entradaRev,
+        periodo,
+        new Map(cuentas.map((c) => [c.id, c])),
+      );
+      if (!validacion.valido) {
+        throw Object.assign(new Error(validacion.errores.join('; ')), { statusCode: 422 });
+      }
+      const creado = await repo.crearAsiento(entradaRev, true, usuarioSub);
+      await repo.marcarRevertido(original.id, creado.id);
+      return creado;
+    });
+
+    return reply.status(201).send(contraasiento);
+  });
+
+  app.post('/v1/integracion/gobernanza/lotes', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const resultado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
+      const traducido = traducirLoteGobernanza(req.body, periodos, cuentas);
+      if (traducido.rechazados.length > 0) {
+        throw Object.assign(
+          new Error(
+            `Lote rechazado por ${traducido.rechazados.length} registro(s) inválido(s): ${traducido.rechazados[0]?.errores.join(', ')}`,
+          ),
+          { statusCode: 422 },
+        );
+      }
+      return repo.ingerirLoteGobernanza(
+        traducido.referencia_lote,
+        traducido.origen_sistema,
+        traducido.asientos,
+        usuarioSub,
+      );
+    });
+    return reply.status(201).send(resultado);
+  });
+
+  app.get('/v1/reportes/sumas-saldos', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const q = req.query as { desde?: string; hasta?: string };
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const [cuentas, movs] = await Promise.all([
+        repo.listarCuentas(),
+        repo.obtenerMovimientosConfirmados(q.desde, q.hasta),
+      ]);
+      return calcularSumasYSaldos(cuentas, movs, 'BOB');
+    });
+  });
+
+  app.get('/v1/reportes/balance-general', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const q = req.query as { fecha_corte?: string };
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const [cuentas, movs] = await Promise.all([
+        repo.listarCuentas(),
+        repo.obtenerMovimientosConfirmados(undefined, q.fecha_corte),
+      ]);
+      return calcularBalanceGeneral(cuentas, movs, 'BOB');
+    });
+  });
+
+  app.get('/v1/reportes/estado-resultados', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const q = req.query as { desde?: string; hasta?: string };
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+      const [cuentas, movs] = await Promise.all([
+        repo.listarCuentas(),
+        repo.obtenerMovimientosConfirmados(q.desde, q.hasta),
+      ]);
+      return calcularEstadoResultados(cuentas, movs, 'BOB');
+    });
+  });
+
+  return app;
+}

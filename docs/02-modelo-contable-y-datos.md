@@ -4,12 +4,12 @@ El esquema ejecutable vive en [`db/migrations/0001_esquema_base.sql`](../db/migr
 
 ## 1. Grupos de tablas
 
-| Grupo | Ámbito | Tablas | Propósito |
-| --- | --- | --- | --- |
-| Catálogo global | Plataforma | `parametro_def`, `parametro_pais`, `plantilla_cuenta`, `ufv_indice` | Normativa por país con fecha de vigencia, plantilla de plan de cuentas y serie oficial de UFV |
-| Tenencia | Plataforma / Empresa | `empresa`, `membresia` | Aislamiento multiempresa y membresía de usuarios (compatible con Identity Platform) |
-| Estructura contable | Empresa (RLS) | `plan_cuentas`, `centro_costo`, `periodo_contable`, `tipo_cambio`, `parametro_empresa` | Cuentas jerárquicas, dimensiones analíticas, gestión y períodos mensuales, tipos de cambio |
-| Libro Diario | Empresa (RLS) | `asiento`, `asiento_linea`, `lote_gobernanza` | Registro inmutable de partida doble y trazabilidad hacia `Gobernanza_Contable` |
+| Grupo               | Ámbito               | Tablas                                                                                 | Propósito                                                                                     |
+| ------------------- | -------------------- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Catálogo global     | Plataforma           | `parametro_def`, `parametro_pais`, `plantilla_cuenta`, `ufv_indice`                    | Normativa por país con fecha de vigencia, plantilla de plan de cuentas y serie oficial de UFV |
+| Tenencia            | Plataforma / Empresa | `empresa`, `membresia`                                                                 | Aislamiento multiempresa y membresía de usuarios (compatible con Identity Platform)           |
+| Estructura contable | Empresa (RLS)        | `plan_cuentas`, `centro_costo`, `periodo_contable`, `tipo_cambio`, `parametro_empresa` | Cuentas jerárquicas, dimensiones analíticas, gestión y períodos mensuales, tipos de cambio    |
+| Libro Diario        | Empresa (RLS)        | `asiento`, `asiento_linea`, `lote_gobernanza`                                          | Registro inmutable de partida doble y trazabilidad hacia `Gobernanza_Contable`                |
 
 ## 2. Aislamiento multiempresa (RLS)
 
