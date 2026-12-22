@@ -9,7 +9,9 @@ import {
 } from '@ca/nucleo-contable';
 import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
 import {
+  calcularAjusteInflacionNc3,
   calcularConciliacionIue,
+  calcularDepreciacionPeriodo,
   calcularRetencionCompraSinFactura,
   liquidarMesIvaIt,
 } from '@ca/paquete-bo';
@@ -22,7 +24,7 @@ import {
   type AsientoUi,
 } from './datos-demo.js';
 
-type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal';
+type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal' | 'avanzado';
 
 export function App() {
   const [empresaId, setEmpresaId] = useState(EMPRESAS_DEMO[0]!.id);
@@ -233,6 +235,7 @@ export function App() {
             ['sumas', 'Sumas y Saldos'],
             ['eeff', 'Estados Financieros'],
             ['fiscal', 'Fiscal Bolivia (SIAT)'],
+            ['avanzado', 'Avanzado (Activos / NC 3)'],
           ] as const
         ).map(([id, etiqueta]) => (
           <button
@@ -672,6 +675,110 @@ export function App() {
                         </td>
                         <td className="num">
                           <strong>{concIue.iue_determinado}</strong>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </section>
+              </div>
+            );
+          })()}
+
+        {pestana === 'avanzado' &&
+          (() => {
+            const depDemo = calcularDepreciacionPeriodo(
+              [
+                {
+                  codigo: 'AF-001',
+                  descripcion: 'Equipos de Computación (4 años / 25%)',
+                  clase: 'equipos_computacion',
+                  valor_actualizado: '12000.00',
+                  depreciacion_acumulada_previa: '0.00',
+                },
+                {
+                  codigo: 'AF-002',
+                  descripcion: 'Muebles y Enseres (10 años / 10%)',
+                  clase: 'muebles_enseres',
+                  valor_actualizado: '24000.00',
+                  depreciacion_acumulada_previa: '2000.00',
+                },
+              ],
+              1,
+            );
+            const nc3Demo = calcularAjusteInflacionNc3(
+              [
+                {
+                  cuenta_codigo: '1.2.3.07',
+                  cuenta_nombre: 'Equipos de Computación',
+                  tipo: 'activo_no_monetario',
+                  valor_libros: '12000.00',
+                },
+                {
+                  cuenta_codigo: '3.1.1.01',
+                  cuenta_nombre: 'Capital Social',
+                  tipo: 'capital',
+                  valor_libros: '50000.00',
+                },
+              ],
+              '2.50000',
+              '2.55000',
+              true,
+            );
+            return (
+              <div className="grid-2">
+                <section className="tarjeta">
+                  <h2>Depreciación Mensual de Activos Fijos (DS 24051)</h2>
+                  <table className="tabla">
+                    <thead>
+                      <tr>
+                        <th>Código</th>
+                        <th>Activo</th>
+                        <th className="num">Dep. Mes</th>
+                        <th className="num">Valor Neto</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {depDemo.detalles.map((d) => (
+                        <tr key={d.codigo}>
+                          <td className="mono">{d.codigo}</td>
+                          <td>{d.descripcion}</td>
+                          <td className="num">{d.depreciacion_periodo}</td>
+                          <td className="num">{d.valor_neto_libros}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot>
+                      <tr>
+                        <th colSpan={2}>TOTAL DEPRECIACIÓN (BOB)</th>
+                        <th className="num">{depDemo.total_depreciacion}</th>
+                        <th />
+                      </tr>
+                    </tfoot>
+                  </table>
+                </section>
+
+                <section className="tarjeta">
+                  <h2>Simulación Ajuste por Inflación NC 3 (UFV / AITB)</h2>
+                  <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
+                    Factor UFV: <strong>{nc3Demo.factor_ufv}</strong> (configurable por gestión
+                    según resolución del CTNAC).
+                  </p>
+                  <table className="tabla">
+                    <tbody>
+                      <tr>
+                        <td>AITB Acreedor (4.2.1.04)</td>
+                        <td className="num">{nc3Demo.aitb_acreedor}</td>
+                      </tr>
+                      <tr>
+                        <td>AITB Deudor (5.4.1.05)</td>
+                        <td className="num">{nc3Demo.aitb_deudor}</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <strong>Efecto Neto AITB</strong>
+                        </td>
+                        <td className="num">
+                          <strong>{nc3Demo.aitb_neto}</strong>
                         </td>
                       </tr>
                     </tbody>
