@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../../packages/nucleo-contable/tsconfig.build.json" },
+    { "path": "../../packages/conector-gobernanza/tsconfig.build.json" },
+    { "path": "../../packages/paquete-bo/tsconfig.build.json" }
+  ],
+  "include": ["src/**/*.ts"],
+  "exclude": ["src/**/*.test.ts"]
+}

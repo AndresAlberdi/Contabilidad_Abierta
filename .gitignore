@@ -4,6 +4,7 @@ dist/
 build/
 coverage/
 .turbo/
+*.tsbuildinfo
 
 # Entorno y secretos (nunca versionar)
 .env
