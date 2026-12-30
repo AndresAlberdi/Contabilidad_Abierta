@@ -29,6 +29,7 @@ export default defineConfig({
         'apps/api/src/main.ts',
         'apps/web/src/main.tsx',
         'apps/web/src/App.tsx',
+        'apps/web/src/Login.tsx',
       ],
       thresholds: {
         lines: 70,

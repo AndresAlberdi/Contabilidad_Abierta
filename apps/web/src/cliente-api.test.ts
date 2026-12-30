@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import { calcularBalanceGeneral } from '@ca/nucleo-contable';
+import {
+  cerrarSesionLocal,
+  enviarEnlaceContrasena,
+  iniciarSesionConCorreo,
+  leerSesionActiva,
+} from './auth-firebase.js';
 import { crearClienteApi } from './cliente-api.js';
 import {
   DATOS_POR_EMPRESA_DEMO,
@@ -78,5 +84,31 @@ describe('crearClienteApi', () => {
     expect(bgOriente.cuadrado).toBe(true);
     expect(bgAndina.total_activo).not.toBe(bgOriente.total_activo);
     expect(bgAndina.total_patrimonio).not.toBe(bgOriente.total_patrimonio);
+  });
+
+  it('autentica con Identity Toolkit REST API y solicita enlace de contraseña', async () => {
+    vi.stubEnv('VITE_FIREBASE_API_KEY', 'clave-publica-prueba');
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        localId: 'uid-admin',
+        email: 'alberdi.andres@gmail.com',
+        idToken: 'jwt-id-token',
+        expiresIn: '3600',
+      }),
+    })) as unknown as typeof fetch;
+
+    const sesion = await iniciarSesionConCorreo(
+      'alberdi.andres@gmail.com',
+      'ClaveSegura1234',
+      fetchMock,
+    );
+    expect(sesion.uid).toBe('uid-admin');
+    expect(sesion.correo).toBe('alberdi.andres@gmail.com');
+
+    await enviarEnlaceContrasena('alberdi.andres@gmail.com', fetchMock);
+    cerrarSesionLocal();
+    expect(leerSesionActiva()).toBeNull();
+    vi.unstubAllEnvs();
   });
 });

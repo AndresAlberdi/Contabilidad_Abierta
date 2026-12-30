@@ -1,0 +1,93 @@
+# =============================================================================
+# codeql.yml — SAST avanzado con CodeQL (solo Modo A público o Modo B con GHAS)
+# Versión: 2.6 | Fecha: 2026-12-23
+# =============================================================================
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  preparar:
+    name: Preparar matriz de lenguajes
+    if: github.event.repository.visibility == 'public' || vars.GHAS_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      lenguajes: ${{ steps.matriz.outputs.lenguajes }}
+    steps:
+      - name: Construir matriz
+        id: matriz
+        env:
+          LENGUAJES: ${{ vars.CODEQL_LENGUAJES || 'javascript-typescript' }}
+        run: |
+          json=$(printf '%s' "$LENGUAJES" | tr -d ' ' | jq -R -c 'split(",")')
+          echo "lenguajes=$json" >> "$GITHUB_OUTPUT"
+          echo "Lenguajes CodeQL: $json"
+
+  analizar:
+    name: CodeQL (${{ matrix.lenguaje }})
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lenguaje: ${{ fromJson(needs.preparar.outputs.lenguajes) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Inicializar CodeQL
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.lenguaje }}
+          build-mode: none
+          queries: security-extended
+
+      - name: Analizar
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.lenguaje }}
+
+  revision-dependencias:
+    name: Revisión de dependencias (PR)
+    if: >-
+      github.event_name == 'pull_request'
+      && (github.event.repository.visibility == 'public' || vars.GHAS_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Dependency review
+        id: revision
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+
+      - name: Explicar el fallo de la revisión de dependencias
+        if: failure() && steps.revision.outcome == 'failure'
+        run: |
+          echo "::error::La revisión de dependencias falló. Si el motivo es un 403 («Dependency review is not supported on this repository»), la causa habitual es el Dependency graph desactivado: actívelo en Settings → Code security → Dependency graph y vuelva a ejecutar el job. Si el motivo es una vulnerabilidad high o critical, revise el resumen del paso anterior."

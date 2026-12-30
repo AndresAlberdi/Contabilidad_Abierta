@@ -5,6 +5,7 @@ import type {
   MovimientoMayor,
   PeriodoContable,
 } from '@ca/nucleo-contable';
+import type { RolEmpresa } from './rbac.js';
 
 export interface NuevaCuentaInput {
   codigo: string;
@@ -15,6 +16,22 @@ export interface NuevaCuentaInput {
   saldo_normal: CuentaContable['saldo_normal'];
   imputable: boolean;
   clasificacion_eeff: string;
+}
+
+export interface ActualizarCuentaInput {
+  nombre?: string;
+  naturaleza?: CuentaContable['naturaleza'];
+  saldo_normal?: CuentaContable['saldo_normal'];
+  imputable?: boolean;
+  clasificacion_eeff?: string;
+  activa?: boolean;
+}
+
+export interface MembresiaEmpresa {
+  empresa_id: string;
+  usuario_sub: string;
+  rol: RolEmpresa;
+  activa: boolean;
 }
 
 export interface NuevoPeriodoInput {
@@ -39,7 +56,20 @@ export interface ResultadoLotePersistido {
 export interface RepositorioContable {
   listarCuentas(): Promise<CuentaContable[]>;
   crearCuenta(entrada: NuevaCuentaInput): Promise<CuentaContable>;
+  actualizarCuenta(
+    cuentaId: string,
+    cambios: ActualizarCuentaInput,
+  ): Promise<CuentaContable | null>;
+  eliminarODesactivarCuenta(
+    cuentaId: string,
+  ): Promise<{ accion: 'eliminada' | 'desactivada' } | null>;
   clonarPlanBolivia(): Promise<number>;
+  listarMembresias(): Promise<MembresiaEmpresa[]>;
+  asignarMembresia(
+    usuarioSub: string,
+    rol: RolEmpresa,
+    activa?: boolean,
+  ): Promise<MembresiaEmpresa>;
   listarPeriodos(): Promise<PeriodoContable[]>;
   crearPeriodo(entrada: NuevoPeriodoInput): Promise<PeriodoContable>;
   cerrarPeriodo(periodoId: string, usuarioSub: string): Promise<PeriodoContable | null>;
@@ -102,6 +132,83 @@ export function crearRepositorioPg(client: pg.PoolClient, empresaId: string): Re
         [empresaId],
       );
       return res.rows[0]?.clonar_plan_cuentas_empresa ?? 0;
+    },
+
+    async actualizarCuenta(cuentaId, cambios) {
+      const res = await client.query<CuentaContable>(
+        `UPDATE plan_cuentas
+            SET nombre = COALESCE($3, nombre),
+                naturaleza = COALESCE($4, naturaleza),
+                saldo_normal = COALESCE($5, saldo_normal),
+                imputable = COALESCE($6, imputable),
+                clasificacion_eeff = COALESCE($7, clasificacion_eeff),
+                activa = COALESCE($8, activa)
+          WHERE empresa_id = $1 AND id = $2
+          RETURNING id, codigo, nombre, nivel, naturaleza, saldo_normal, imputable, clasificacion_eeff, activa`,
+        [
+          empresaId,
+          cuentaId,
+          cambios.nombre ?? null,
+          cambios.naturaleza ?? null,
+          cambios.saldo_normal ?? null,
+          cambios.imputable ?? null,
+          cambios.clasificacion_eeff ?? null,
+          cambios.activa ?? null,
+        ],
+      );
+      return res.rows[0] ?? null;
+    },
+
+    async eliminarODesactivarCuenta(cuentaId) {
+      const movs = await client.query<{ total: string }>(
+        'SELECT count(*)::text AS total FROM asiento_linea WHERE empresa_id = $1 AND cuenta_id = $2',
+        [empresaId, cuentaId],
+      );
+      const hijas = await client.query<{ total: string }>(
+        'SELECT count(*)::text AS total FROM plan_cuentas WHERE empresa_id = $1 AND padre_id = $2',
+        [empresaId, cuentaId],
+      );
+      const tieneDependencias =
+        Number(movs.rows[0]?.total ?? '0') > 0 || Number(hijas.rows[0]?.total ?? '0') > 0;
+
+      if (tieneDependencias) {
+        const upd = await client.query(
+          'UPDATE plan_cuentas SET activa = false WHERE empresa_id = $1 AND id = $2 RETURNING id',
+          [empresaId, cuentaId],
+        );
+        return upd.rowCount ? { accion: 'desactivada' } : null;
+      }
+
+      const del = await client.query(
+        'DELETE FROM plan_cuentas WHERE empresa_id = $1 AND id = $2 RETURNING id',
+        [empresaId, cuentaId],
+      );
+      return del.rowCount ? { accion: 'eliminada' } : null;
+    },
+
+    async listarMembresias() {
+      const res = await client.query<MembresiaEmpresa>(
+        `SELECT empresa_id, usuario_sub, rol, activa
+           FROM membresia
+          WHERE empresa_id = $1
+          ORDER BY rol, usuario_sub`,
+        [empresaId],
+      );
+      return res.rows;
+    },
+
+    async asignarMembresia(usuarioSub, rol, activa = true) {
+      const res = await client.query<MembresiaEmpresa>(
+        `INSERT INTO membresia (empresa_id, usuario_sub, rol, activa)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (empresa_id, usuario_sub)
+         DO UPDATE SET rol = EXCLUDED.rol, activa = EXCLUDED.activa
+         RETURNING empresa_id, usuario_sub, rol, activa`,
+        [empresaId, usuarioSub, rol, activa],
+      );
+      const fila = res.rows[0];
+      if (!fila) throw new Error('No se pudo asignar la membresía');
+      return fila;
     },
 
     async listarPeriodos() {
