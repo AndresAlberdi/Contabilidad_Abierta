@@ -5,6 +5,7 @@ build/
 coverage/
 .turbo/
 *.tsbuildinfo
+.firebase/
 
 # Entorno y secretos (nunca versionar)
 .env
