@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import { calcularBalanceGeneral } from '@ca/nucleo-contable';
 import { crearClienteApi } from './cliente-api.js';
-import { LOTE_GOBERNANZA_EJEMPLO } from './datos-demo.js';
+import {
+  DATOS_POR_EMPRESA_DEMO,
+  EMPRESA_ANDINA_ID,
+  EMPRESA_ORIENTE_ID,
+  LOTE_GOBERNANZA_EJEMPLO,
+  PLAN_CUENTAS_DEMO,
+} from './datos-demo.js';
 
 describe('crearClienteApi', () => {
   it('envía cabeceras Authorization y X-Empresa-Id en consultas y mutaciones', async () => {
@@ -54,5 +61,22 @@ describe('crearClienteApi', () => {
     });
 
     await expect(api.listarPlanCuentas()).rejects.toThrow('Error HTTP 403: Sin membresía');
+  });
+
+  it('mantiene datos contables y saldos aislados y distintos por empresa en modo multiempresa', () => {
+    const movsAndina = DATOS_POR_EMPRESA_DEMO[EMPRESA_ANDINA_ID]!.asientosIniciales.flatMap(
+      (a) => a.lineas,
+    );
+    const movsOriente = DATOS_POR_EMPRESA_DEMO[EMPRESA_ORIENTE_ID]!.asientosIniciales.flatMap(
+      (a) => a.lineas,
+    );
+
+    const bgAndina = calcularBalanceGeneral(PLAN_CUENTAS_DEMO, movsAndina, 'BOB');
+    const bgOriente = calcularBalanceGeneral(PLAN_CUENTAS_DEMO, movsOriente, 'BOB');
+
+    expect(bgAndina.cuadrado).toBe(true);
+    expect(bgOriente.cuadrado).toBe(true);
+    expect(bgAndina.total_activo).not.toBe(bgOriente.total_activo);
+    expect(bgAndina.total_patrimonio).not.toBe(bgOriente.total_patrimonio);
   });
 });

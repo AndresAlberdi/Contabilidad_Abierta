@@ -1,0 +1,16 @@
+.git
+.github
+.claude
+.security-reports
+node_modules
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+coverage
+.env
+.env.*
+docs
+apps/web
+*.md
+security-local.sh
+docker-compose.yml

@@ -16,9 +16,8 @@ import {
   liquidarMesIvaIt,
 } from '@ca/paquete-bo';
 import {
-  ASIENTOS_INICIALES_DEMO,
+  DATOS_POR_EMPRESA_DEMO,
   EMPRESAS_DEMO,
-  LOTE_GOBERNANZA_EJEMPLO,
   PERIODO_DEMO,
   PLAN_CUENTAS_DEMO,
   type AsientoUi,
@@ -26,11 +25,32 @@ import {
 
 type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal' | 'avanzado';
 
+function crearEstadoInicialAsientos(): Record<string, AsientoUi[]> {
+  const mapa: Record<string, AsientoUi[]> = {};
+  for (const emp of EMPRESAS_DEMO) {
+    mapa[emp.id] = [...(DATOS_POR_EMPRESA_DEMO[emp.id]?.asientosIniciales ?? [])];
+  }
+  return mapa;
+}
+
+function crearEstadoInicialLotes(): Record<string, string> {
+  const mapa: Record<string, string> = {};
+  for (const emp of EMPRESAS_DEMO) {
+    const lote = DATOS_POR_EMPRESA_DEMO[emp.id]?.loteGobernanza;
+    mapa[emp.id] = lote ? JSON.stringify(lote, null, 2) : '{}';
+  }
+  return mapa;
+}
+
 export function App() {
   const [empresaId, setEmpresaId] = useState(EMPRESAS_DEMO[0]!.id);
   const [pestana, setPestana] = useState<Pestana>('diario');
   const [busquedaPlan, setBusquedaPlan] = useState('');
-  const [asientos, setAsientos] = useState<AsientoUi[]>(ASIENTOS_INICIALES_DEMO);
+  const [asientosPorEmpresa, setAsientosPorEmpresa] = useState<Record<string, AsientoUi[]>>(
+    crearEstadoInicialAsientos,
+  );
+  const [loteJsonPorEmpresa, setLoteJsonPorEmpresa] =
+    useState<Record<string, string>>(crearEstadoInicialLotes);
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'error'; texto: string } | null>(null);
 
   // Formulario rápido de asiento de 2 líneas
@@ -40,13 +60,17 @@ export function App() {
   const [cuentaHaber, setCuentaHaber] = useState(PLAN_CUENTAS_DEMO[7]!.id);
   const [monto, setMonto] = useState('1000.00');
 
-  // Lote JSON editable de Gobernanza_Contable
-  const [loteJson, setLoteJson] = useState(() => JSON.stringify(LOTE_GOBERNANZA_EJEMPLO, null, 2));
-
   // Calculadora fiscal Bolivia (retenciones)
   const [retImporte, setRetImporte] = useState('1000.00');
   const [retTipo, setRetTipo] = useState<'bienes' | 'servicios'>('servicios');
   const [retAsume, setRetAsume] = useState(false);
+
+  const asientos = useMemo(
+    () => asientosPorEmpresa[empresaId] ?? [],
+    [asientosPorEmpresa, empresaId],
+  );
+  const loteJson = loteJsonPorEmpresa[empresaId] ?? '{}';
+  const datosEmpresaActiva = DATOS_POR_EMPRESA_DEMO[empresaId]!;
 
   const cuentasPorId = useMemo(() => new Map(PLAN_CUENTAS_DEMO.map((c) => [c.id, c])), []);
 
@@ -80,6 +104,19 @@ export function App() {
     [movimientosConfirmados],
   );
 
+  // Totales tributarios derivados dinámicamente de los asientos confirmados de la empresa activa
+  const totalesFiscalesEmpresa = useMemo(() => {
+    const filaDf = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '2.1.2.01');
+    const filaCf = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '1.1.4.01');
+    const filaIt = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '5.3.1.06');
+    const debitoFiscal = filaDf?.saldo_acreedor ?? '0.00';
+    const creditoFiscal = filaCf?.saldo_deudor ?? '0.00';
+    // Ingresos gravados IT aproximados a partir del IT 3% devengado (o ingresos operativos / 0.87)
+    const itDevengado = Number(filaIt?.saldo_deudor ?? '0');
+    const ingresosGravadosIt = itDevengado > 0 ? (itDevengado / 0.03).toFixed(2) : '0.00';
+    return { debitoFiscal, creditoFiscal, ingresosGravadosIt };
+  }, [sumasYSaldos]);
+
   const cuentasFiltradas = useMemo(() => {
     const q = busquedaPlan.trim().toLowerCase();
     if (!q) return PLAN_CUENTAS_DEMO;
@@ -87,6 +124,18 @@ export function App() {
       (c) => c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q),
     );
   }, [busquedaPlan]);
+
+  function cambiarEmpresa(nuevoId: string) {
+    setEmpresaId(nuevoId);
+    setMensaje(null);
+  }
+
+  function actualizarAsientosEmpresa(updater: (prev: AsientoUi[]) => AsientoUi[]) {
+    setAsientosPorEmpresa((mapa) => ({
+      ...mapa,
+      [empresaId]: updater(mapa[empresaId] ?? []),
+    }));
+  }
 
   function registrarAsientoManual(ev: React.FormEvent) {
     ev.preventDefault();
@@ -110,11 +159,11 @@ export function App() {
     }
 
     const siguienteNumero = asientos.length + 1;
-    setAsientos((prev) => [
+    actualizarAsientosEmpresa((prev) => [
       ...prev,
       {
         ...candidato,
-        id: `a-manual-${siguienteNumero}`,
+        id: `a-manual-${empresaId.slice(0, 4)}-${siguienteNumero}`,
         numero_correlativo: siguienteNumero,
         estado: 'confirmado',
       },
@@ -122,7 +171,7 @@ export function App() {
     setGlosa('');
     setMensaje({
       tipo: 'ok',
-      texto: `Asiento #${siguienteNumero} confirmado por Bs ${validacion.total_debe}.`,
+      texto: `Asiento #${siguienteNumero} confirmado en ${empresaActiva.razonSocial} por Bs ${validacion.total_debe}.`,
     });
   }
 
@@ -134,11 +183,11 @@ export function App() {
       `Reversión de asiento #${original.numero_correlativo}: ${original.glosa}`,
     );
     const siguienteNumero = asientos.length + 1;
-    setAsientos((prev) => [
+    actualizarAsientosEmpresa((prev) => [
       ...prev.map((a) => (a.id === original.id ? { ...a, estado: 'revertido' as const } : a)),
       {
         ...contra,
-        id: `a-rev-${siguienteNumero}`,
+        id: `a-rev-${empresaId.slice(0, 4)}-${siguienteNumero}`,
         numero_correlativo: siguienteNumero,
         estado: 'confirmado',
       },
@@ -178,18 +227,18 @@ export function App() {
         const numero = asientos.length + nuevos.length + 1;
         nuevos.push({
           ...a,
-          id: `a-gc-${numero}`,
+          id: `a-gc-${empresaId.slice(0, 4)}-${numero}`,
           numero_correlativo: numero,
           estado: 'confirmado',
         });
       }
 
       if (nuevos.length > 0) {
-        setAsientos((prev) => [...prev, ...nuevos]);
+        actualizarAsientosEmpresa((prev) => [...prev, ...nuevos]);
       }
       setMensaje({
         tipo: 'ok',
-        texto: `Lote ${resultado.referencia_lote}: ${procesados} contabilizado(s), ${omitidos} omitido(s) por idempotencia.`,
+        texto: `Lote ${resultado.referencia_lote} (${empresaActiva.razonSocial}): ${procesados} contabilizado(s), ${omitidos} omitido(s) por idempotencia.`,
       });
     } catch (err) {
       setMensaje({
@@ -207,15 +256,15 @@ export function App() {
         <div>
           <h1>Contabilidad Abierta — Bolivia (NIIF / CTNAC)</h1>
           <p>
-            Complemento contable abierto de Gobernanza Contable · Período activo: 2026-01 (Abierto)
-            · NIT {empresaActiva.nit}
+            {empresaActiva.razonSocial} · {empresaActiva.rubro} · Período: 2026-01 (Abierto) · NIT{' '}
+            {empresaActiva.nit}
           </p>
         </div>
         <div className="app-controles">
           <select
             aria-label="Empresa activa"
             value={empresaId}
-            onChange={(e) => setEmpresaId(e.target.value)}
+            onChange={(e) => cambiarEmpresa(e.target.value)}
           >
             {EMPRESAS_DEMO.map((emp) => (
               <option key={emp.id} value={emp.id}>
@@ -258,9 +307,10 @@ export function App() {
 
         {pestana === 'plan' && (
           <section className="tarjeta">
-            <h2>Plan de Cuentas Bolivia (NIIF / CTNAC)</h2>
+            <h2>Plan de Cuentas Bolivia — {empresaActiva.razonSocial}</h2>
             <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
-              Muestra de cuentas imputables del catálogo base (219 cuentas completas en PostgreSQL).
+              Muestra de cuentas imputables del catálogo base (219 cuentas completas en PostgreSQL
+              aisladas por <code>empresa_id</code> con RLS).
             </p>
             <input
               className="campo"
@@ -297,7 +347,7 @@ export function App() {
         {pestana === 'diario' && (
           <>
             <section className="tarjeta">
-              <h2>Nuevo Asiento Contable (Partida Doble)</h2>
+              <h2>Nuevo Asiento Contable — {empresaActiva.razonSocial}</h2>
               <form onSubmit={registrarAsientoManual} className="grid-2">
                 <div>
                   <label>Fecha contable</label>
@@ -365,7 +415,7 @@ export function App() {
             </section>
 
             <section className="tarjeta">
-              <h2>Libro Diario Inmutable</h2>
+              <h2>Libro Diario Inmutable — {empresaActiva.razonSocial}</h2>
               <table className="tabla">
                 <thead>
                   <tr>
@@ -420,7 +470,7 @@ export function App() {
 
         {pestana === 'gobernanza' && (
           <section className="tarjeta">
-            <h2>Ingesta Idempotente desde Gobernanza Contable</h2>
+            <h2>Ingesta Idempotente desde Gobernanza Contable — {empresaActiva.razonSocial}</h2>
             <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
               Procesa lotes de <code>registro_unificado</code> conservando{' '}
               <code>origen_huella_cierre</code>. Reenviar el mismo lote omite duplicados por
@@ -430,7 +480,9 @@ export function App() {
               className="campo mono"
               rows={14}
               value={loteJson}
-              onChange={(e) => setLoteJson(e.target.value)}
+              onChange={(e) =>
+                setLoteJsonPorEmpresa((prev) => ({ ...prev, [empresaId]: e.target.value }))
+              }
             />
             <div style={{ marginTop: '0.75rem' }}>
               <button type="button" className="btn" onClick={ingerirLote}>
@@ -443,7 +495,7 @@ export function App() {
         {pestana === 'sumas' && (
           <section className="tarjeta">
             <h2>
-              Balance de Comprobación de Sumas y Saldos{' '}
+              Balance de Comprobación de Sumas y Saldos — {empresaActiva.razonSocial}{' '}
               <span className={`badge ${sumasYSaldos.cuadrado ? 'badge-ok' : 'badge-error'}`}>
                 {sumasYSaldos.cuadrado ? 'Cuadrado' : 'Descuadrado'}
               </span>
@@ -488,7 +540,7 @@ export function App() {
           <div className="grid-2">
             <section className="tarjeta">
               <h2>
-                Balance General ({balanceGeneral.moneda}){' '}
+                Balance General ({balanceGeneral.moneda}) — {empresaActiva.razonSocial}{' '}
                 <span className={`badge ${balanceGeneral.cuadrado ? 'badge-ok' : 'badge-error'}`}>
                   {balanceGeneral.cuadrado ? 'Ecuación Cuadrada' : 'Descuadrado'}
                 </span>
@@ -585,9 +637,9 @@ export function App() {
             })();
             const liqMes = liquidarMesIvaIt({
               fecha_cierre: '2026-01-31',
-              debito_fiscal_iva: '1300.00',
-              credito_fiscal_iva: '130.00',
-              ingresos_gravados_it: '10000.00',
+              debito_fiscal_iva: totalesFiscalesEmpresa.debitoFiscal,
+              credito_fiscal_iva: totalesFiscalesEmpresa.creditoFiscal,
+              ingresos_gravados_it: totalesFiscalesEmpresa.ingresosGravadosIt,
               saldo_iue_por_compensar: '0.00',
             });
             const concIue = calcularConciliacionIue(
@@ -654,12 +706,24 @@ export function App() {
                 </section>
 
                 <section className="tarjeta">
-                  <h2>Liquidación Mensual IVA/IT y Conciliación IUE</h2>
+                  <h2>Liquidación Mensual IVA/IT e IUE — {empresaActiva.razonSocial}</h2>
                   <table className="tabla">
                     <tbody>
                       <tr>
-                        <td>IVA por Pagar (estimado período)</td>
-                        <td className="num">{liqMes.iva_por_pagar}</td>
+                        <td>Débito Fiscal IVA (2.1.2.01)</td>
+                        <td className="num">{liqMes.debito_fiscal_iva}</td>
+                      </tr>
+                      <tr>
+                        <td>Crédito Fiscal IVA (1.1.4.01)</td>
+                        <td className="num">{liqMes.credito_fiscal_periodo}</td>
+                      </tr>
+                      <tr>
+                        <td>
+                          <strong>IVA por Pagar (período)</strong>
+                        </td>
+                        <td className="num">
+                          <strong>{liqMes.iva_por_pagar}</strong>
+                        </td>
                       </tr>
                       <tr>
                         <td>IT 3% por Pagar</td>
@@ -686,40 +750,9 @@ export function App() {
 
         {pestana === 'avanzado' &&
           (() => {
-            const depDemo = calcularDepreciacionPeriodo(
-              [
-                {
-                  codigo: 'AF-001',
-                  descripcion: 'Equipos de Computación (4 años / 25%)',
-                  clase: 'equipos_computacion',
-                  valor_actualizado: '12000.00',
-                  depreciacion_acumulada_previa: '0.00',
-                },
-                {
-                  codigo: 'AF-002',
-                  descripcion: 'Muebles y Enseres (10 años / 10%)',
-                  clase: 'muebles_enseres',
-                  valor_actualizado: '24000.00',
-                  depreciacion_acumulada_previa: '2000.00',
-                },
-              ],
-              1,
-            );
+            const depDemo = calcularDepreciacionPeriodo(datosEmpresaActiva.activosFijos, 1);
             const nc3Demo = calcularAjusteInflacionNc3(
-              [
-                {
-                  cuenta_codigo: '1.2.3.07',
-                  cuenta_nombre: 'Equipos de Computación',
-                  tipo: 'activo_no_monetario',
-                  valor_libros: '12000.00',
-                },
-                {
-                  cuenta_codigo: '3.1.1.01',
-                  cuenta_nombre: 'Capital Social',
-                  tipo: 'capital',
-                  valor_libros: '50000.00',
-                },
-              ],
+              datosEmpresaActiva.partidasNc3,
               '2.50000',
               '2.55000',
               true,
@@ -727,7 +760,7 @@ export function App() {
             return (
               <div className="grid-2">
                 <section className="tarjeta">
-                  <h2>Depreciación Mensual de Activos Fijos (DS 24051)</h2>
+                  <h2>Depreciación Mensual (DS 24051) — {empresaActiva.razonSocial}</h2>
                   <table className="tabla">
                     <thead>
                       <tr>
@@ -758,7 +791,7 @@ export function App() {
                 </section>
 
                 <section className="tarjeta">
-                  <h2>Simulación Ajuste por Inflación NC 3 (UFV / AITB)</h2>
+                  <h2>Ajuste por Inflación NC 3 (UFV / AITB) — {empresaActiva.razonSocial}</h2>
                   <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
                     Factor UFV: <strong>{nc3Demo.factor_ufv}</strong> (configurable por gestión
                     según resolución del CTNAC).
