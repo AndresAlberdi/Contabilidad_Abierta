@@ -23,12 +23,13 @@ import {
   generarRegistroVentasCsv,
   liquidarMesIvaIt,
 } from '@ca/paquete-bo';
+import { exigirPermiso, type RolEmpresa } from './rbac.js';
 import type { RepositorioContable } from './repositorio.js';
 
 export type EjecutorEmpresa = <T>(
   empresaId: string,
   usuarioSub: string,
-  fn: (repo: RepositorioContable) => Promise<T>,
+  fn: (repo: RepositorioContable, rol: RolEmpresa) => Promise<T>,
 ) => Promise<T>;
 
 export type VerificadorIdentidad = (authorizationHeader: string | undefined) => Promise<string>;
@@ -151,48 +152,128 @@ export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
     return { empresaId, usuarioSub };
   }
 
+  app.get('/v1/sesion', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (_repo, rol) => ({
+      usuario_sub: usuarioSub,
+      empresa_id: empresaId,
+      rol,
+    }));
+  });
+
+  app.get('/v1/usuarios', async (req) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'usuarios:gestionar');
+      return repo.listarMembresias();
+    });
+  });
+
+  app.post('/v1/usuarios', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const cuerpo = z
+      .object({
+        usuario_sub: z.string().min(1).max(128),
+        rol: z.enum(['administrador', 'contador', 'auxiliar', 'auditor']),
+        activa: z.boolean().default(true),
+      })
+      .parse(req.body);
+    const membresia = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'usuarios:gestionar');
+      return repo.asignarMembresia(cuerpo.usuario_sub, cuerpo.rol, cuerpo.activa);
+    });
+    return reply.status(201).send(membresia);
+  });
+
   app.get('/v1/plan-cuentas', async (req) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
-    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) => repo.listarCuentas());
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'lectura');
+      return repo.listarCuentas();
+    });
   });
 
   app.post('/v1/plan-cuentas', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
     const cuerpo = nuevaCuentaSchema.parse(req.body);
-    const cuenta = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
-      repo.crearCuenta(cuerpo),
-    );
+    const cuenta = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'plan_cuentas:abm');
+      return repo.crearCuenta(cuerpo);
+    });
     return reply.status(201).send(cuenta);
+  });
+
+  app.patch('/v1/plan-cuentas/:cuentaId', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const { cuentaId } = req.params as { cuentaId: string };
+    const cuerpo = nuevaCuentaSchema
+      .omit({ codigo: true, padre_id: true, nivel: true })
+      .extend({ activa: z.boolean().optional() })
+      .partial()
+      .parse(req.body);
+    const cuenta = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'plan_cuentas:abm');
+      return repo.actualizarCuenta(cuentaId, cuerpo);
+    });
+    if (!cuenta) {
+      return reply.status(404).type('application/problem+json').send({
+        title: 'Cuenta contable no encontrada',
+        status: 404,
+      });
+    }
+    return cuenta;
+  });
+
+  app.delete('/v1/plan-cuentas/:cuentaId', async (req, reply) => {
+    const { empresaId, usuarioSub } = await extraerContexto(req);
+    const { cuentaId } = req.params as { cuentaId: string };
+    const resultado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'plan_cuentas:abm');
+      return repo.eliminarODesactivarCuenta(cuentaId);
+    });
+    if (!resultado) {
+      return reply.status(404).type('application/problem+json').send({
+        title: 'Cuenta contable no encontrada',
+        status: 404,
+      });
+    }
+    return resultado;
   });
 
   app.post('/v1/plan-cuentas/clonar-bolivia', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
-    const insertadas = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
-      repo.clonarPlanBolivia(),
-    );
+    const insertadas = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'plan_cuentas:abm');
+      return repo.clonarPlanBolivia();
+    });
     return reply.status(201).send({ pais: 'BO', cuentas_insertadas: insertadas });
   });
 
   app.get('/v1/periodos', async (req) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
-    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) => repo.listarPeriodos());
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'lectura');
+      return repo.listarPeriodos();
+    });
   });
 
   app.post('/v1/periodos', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
     const cuerpo = nuevoPeriodoSchema.parse(req.body);
-    const periodo = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
-      repo.crearPeriodo(cuerpo),
-    );
+    const periodo = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'periodo:gestionar');
+      return repo.crearPeriodo(cuerpo);
+    });
     return reply.status(201).send(periodo);
   });
 
   app.post('/v1/periodos/:periodoId/cerrar', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
     const { periodoId } = req.params as { periodoId: string };
-    const cerrado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
-      repo.cerrarPeriodo(periodoId, usuarioSub),
-    );
+    const cerrado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'periodo:gestionar');
+      return repo.cerrarPeriodo(periodoId, usuarioSub);
+    });
     if (!cerrado) {
       return reply.status(404).type('application/problem+json').send({
         title: 'Período contable no encontrado',
@@ -205,16 +286,18 @@ export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
   app.get('/v1/asientos', async (req) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
     const q = req.query as { desde?: string; hasta?: string };
-    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo) =>
-      repo.listarAsientos(q.desde, q.hasta),
-    );
+    return opciones.ejecutarEnEmpresa(empresaId, usuarioSub, (repo, rol) => {
+      exigirPermiso(rol, 'lectura');
+      return repo.listarAsientos(q.desde, q.hasta);
+    });
   });
 
   app.post('/v1/asientos', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
     const cuerpo = nuevoAsientoSchema.parse(req.body);
 
-    const asiento = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+    const asiento = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo, rol) => {
+      exigirPermiso(rol, cuerpo.confirmar ? 'asiento:confirmar' : 'asiento:borrador');
       const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
       const periodo = periodos.find((p) => p.id === cuerpo.periodo_id);
       if (!periodo) {
@@ -235,48 +318,57 @@ export function crearServidor(opciones: OpcionesServidor): FastifyInstance {
     const { asientoId } = req.params as { asientoId: string };
     const cuerpo = reversionSchema.parse(req.body);
 
-    const contraasiento = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
-      const original = await repo.obtenerAsiento(asientoId);
-      if (!original) {
-        throw Object.assign(new Error('Asiento original no encontrado'), { statusCode: 404 });
-      }
-      if (original.estado !== 'confirmado') {
-        throw Object.assign(new Error('Solo se pueden revertir asientos en estado confirmado'), {
-          statusCode: 422,
-        });
-      }
-      const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
-      const periodo = periodos.find((p) => p.id === cuerpo.periodo_id);
-      if (!periodo) {
-        throw Object.assign(new Error('Período contable de reversión no encontrado'), {
-          statusCode: 404,
-        });
-      }
-      const entradaRev = construirContraasiento(
-        original,
-        cuerpo.periodo_id,
-        cuerpo.fecha_contable,
-        cuerpo.glosa,
-      );
-      const validacion = validarAsiento(
-        entradaRev,
-        periodo,
-        new Map(cuentas.map((c) => [c.id, c])),
-      );
-      if (!validacion.valido) {
-        throw Object.assign(new Error(validacion.errores.join('; ')), { statusCode: 422 });
-      }
-      const creado = await repo.crearAsiento(entradaRev, true, usuarioSub);
-      await repo.marcarRevertido(original.id, creado.id);
-      return creado;
-    });
+    const contraasiento = await opciones.ejecutarEnEmpresa(
+      empresaId,
+      usuarioSub,
+      async (repo, rol) => {
+        exigirPermiso(rol, 'asiento:revertir');
+        const original = await repo.obtenerAsiento(asientoId);
+        if (!original) {
+          throw Object.assign(new Error('Asiento original no encontrado'), { statusCode: 404 });
+        }
+        if (original.estado !== 'confirmado') {
+          throw Object.assign(new Error('Solo se pueden revertir asientos en estado confirmado'), {
+            statusCode: 422,
+          });
+        }
+        const [cuentas, periodos] = await Promise.all([
+          repo.listarCuentas(),
+          repo.listarPeriodos(),
+        ]);
+        const periodo = periodos.find((p) => p.id === cuerpo.periodo_id);
+        if (!periodo) {
+          throw Object.assign(new Error('Período contable de reversión no encontrado'), {
+            statusCode: 404,
+          });
+        }
+        const entradaRev = construirContraasiento(
+          original,
+          cuerpo.periodo_id,
+          cuerpo.fecha_contable,
+          cuerpo.glosa,
+        );
+        const validacion = validarAsiento(
+          entradaRev,
+          periodo,
+          new Map(cuentas.map((c) => [c.id, c])),
+        );
+        if (!validacion.valido) {
+          throw Object.assign(new Error(validacion.errores.join('; ')), { statusCode: 422 });
+        }
+        const creado = await repo.crearAsiento(entradaRev, true, usuarioSub);
+        await repo.marcarRevertido(original.id, creado.id);
+        return creado;
+      },
+    );
 
     return reply.status(201).send(contraasiento);
   });
 
   app.post('/v1/integracion/gobernanza/lotes', async (req, reply) => {
     const { empresaId, usuarioSub } = await extraerContexto(req);
-    const resultado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo) => {
+    const resultado = await opciones.ejecutarEnEmpresa(empresaId, usuarioSub, async (repo, rol) => {
+      exigirPermiso(rol, 'gobernanza:ingerir');
       const [cuentas, periodos] = await Promise.all([repo.listarCuentas(), repo.listarPeriodos()]);
       const traducido = traducirLoteGobernanza(req.body, periodos, cuentas);
       if (traducido.rechazados.length > 0) {

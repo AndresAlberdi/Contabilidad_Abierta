@@ -66,6 +66,31 @@ function crearRepositorioMemoria(): RepositorioContable {
       cuentas.push(nueva);
       return nueva;
     },
+    async actualizarCuenta(id, cambios) {
+      const c = cuentas.find((x) => x.id === id);
+      if (!c) return null;
+      Object.assign(c, cambios);
+      return c;
+    },
+    async eliminarODesactivarCuenta(id) {
+      const idx = cuentas.findIndex((x) => x.id === id);
+      if (idx < 0) return null;
+      const tieneMovs = asientos.some((a) => a.lineas.some((l) => l.cuenta_id === id));
+      if (tieneMovs) {
+        cuentas[idx]!.activa = false;
+        return { accion: 'desactivada' };
+      }
+      cuentas.splice(idx, 1);
+      return { accion: 'eliminada' };
+    },
+    async listarMembresias() {
+      return [
+        { empresa_id: EMPRESA_ID, usuario_sub: 'usr_admin', rol: 'administrador', activa: true },
+      ];
+    },
+    async asignarMembresia(usuarioSub, rol, activa = true) {
+      return { empresa_id: EMPRESA_ID, usuario_sub: usuarioSub, rol, activa };
+    },
     async clonarPlanBolivia() {
       return 219;
     },
@@ -145,7 +170,9 @@ function crearRepositorioMemoria(): RepositorioContable {
   };
 }
 
-function construirAppPrueba() {
+function construirAppPrueba(
+  rolActivo: 'administrador' | 'contador' | 'auxiliar' | 'auditor' = 'administrador',
+) {
   const repo = crearRepositorioMemoria();
   return crearServidor({
     verificarIdentidad: async (auth) => {
@@ -154,7 +181,7 @@ function construirAppPrueba() {
       }
       return 'usr_contador';
     },
-    ejecutarEnEmpresa: async (_empresaId, _usuarioSub, fn) => fn(repo),
+    ejecutarEnEmpresa: async (_empresaId, _usuarioSub, fn) => fn(repo, rolActivo),
   });
 }
 
@@ -559,5 +586,58 @@ describe('API Contabilidad Abierta (/salud y /v1)', () => {
     });
     expect(dep.statusCode).toBe(200);
     expect(dep.json().total_depreciacion).toBe('250.00');
+  });
+
+  it('permite ABM de cuentas y gestión de usuarios para administrador, y deniega (403) a auditor', async () => {
+    const appAdmin = construirAppPrueba('administrador');
+    const headers = {
+      authorization: 'Bearer token-valido',
+      'x-empresa-id': EMPRESA_ID,
+    };
+
+    const sesion = await appAdmin.inject({ method: 'GET', url: '/v1/sesion', headers });
+    expect(sesion.statusCode).toBe(200);
+    expect(sesion.json().rol).toBe('administrador');
+
+    const editada = await appAdmin.inject({
+      method: 'PATCH',
+      url: `/v1/plan-cuentas/${CUENTA_CAJA}`,
+      headers,
+      payload: { nombre: 'Caja Central BOB' },
+    });
+    expect(editada.statusCode).toBe(200);
+    expect(editada.json().nombre).toBe('Caja Central BOB');
+
+    const baja = await appAdmin.inject({
+      method: 'DELETE',
+      url: `/v1/plan-cuentas/${CUENTA_CAJA}`,
+      headers,
+    });
+    expect(baja.statusCode).toBe(200);
+    expect(baja.json().accion).toBe('eliminada');
+
+    const usuarios = await appAdmin.inject({ method: 'GET', url: '/v1/usuarios', headers });
+    expect(usuarios.statusCode).toBe(200);
+
+    const asignar = await appAdmin.inject({
+      method: 'POST',
+      url: '/v1/usuarios',
+      headers,
+      payload: { usuario_sub: 'uid-nuevo', rol: 'contador', activa: true },
+    });
+    expect(asignar.statusCode).toBe(201);
+
+    // Auditor recibe 403 al intentar modificar plan de cuentas o gestionar usuarios
+    const appAuditor = construirAppPrueba('auditor');
+    const r403Plan = await appAuditor.inject({
+      method: 'PATCH',
+      url: `/v1/plan-cuentas/${CUENTA_VENTAS}`,
+      headers,
+      payload: { nombre: 'No permitido' },
+    });
+    expect(r403Plan.statusCode).toBe(403);
+
+    const r403Usr = await appAuditor.inject({ method: 'GET', url: '/v1/usuarios', headers });
+    expect(r403Usr.statusCode).toBe(403);
   });
 });

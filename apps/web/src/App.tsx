@@ -5,7 +5,10 @@ import {
   calcularSumasYSaldos,
   construirContraasiento,
   validarAsiento,
+  type CuentaContable,
   type MovimientoMayor,
+  type NaturalezaCuenta,
+  type SaldoNormal,
 } from '@ca/nucleo-contable';
 import { traducirLoteGobernanza } from '@ca/conector-gobernanza';
 import {
@@ -15,6 +18,8 @@ import {
   calcularRetencionCompraSinFactura,
   liquidarMesIvaIt,
 } from '@ca/paquete-bo';
+import { cerrarSesionLocal, leerSesionActiva, type SesionUsuario } from './auth-firebase.js';
+import { Login } from './Login.js';
 import {
   DATOS_POR_EMPRESA_DEMO,
   EMPRESAS_DEMO,
@@ -23,7 +28,25 @@ import {
   type AsientoUi,
 } from './datos-demo.js';
 
-type Pestana = 'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal' | 'avanzado';
+type Pestana =
+  'plan' | 'diario' | 'gobernanza' | 'sumas' | 'eeff' | 'fiscal' | 'avanzado' | 'usuarios';
+
+type RolEmpresaUi = 'administrador' | 'contador' | 'auxiliar' | 'auditor';
+
+interface UsuarioEmpresaUi {
+  correo: string;
+  nombre: string;
+  rol: RolEmpresaUi;
+  activo: boolean;
+}
+
+function crearEstadoInicialCuentas(): Record<string, CuentaContable[]> {
+  const mapa: Record<string, CuentaContable[]> = {};
+  for (const emp of EMPRESAS_DEMO) {
+    mapa[emp.id] = PLAN_CUENTAS_DEMO.map((c) => ({ ...c }));
+  }
+  return mapa;
+}
 
 function crearEstadoInicialAsientos(): Record<string, AsientoUi[]> {
   const mapa: Record<string, AsientoUi[]> = {};
@@ -42,16 +65,52 @@ function crearEstadoInicialLotes(): Record<string, string> {
   return mapa;
 }
 
+function crearEstadoInicialUsuarios(): Record<string, UsuarioEmpresaUi[]> {
+  const mapa: Record<string, UsuarioEmpresaUi[]> = {};
+  for (const emp of EMPRESAS_DEMO) {
+    mapa[emp.id] = [
+      {
+        correo: 'alberdi.andres@gmail.com',
+        nombre: 'Andrés Alberdi',
+        rol: 'administrador',
+        activo: true,
+      },
+    ];
+  }
+  return mapa;
+}
+
 export function App() {
+  const [sesion, setSesion] = useState<SesionUsuario | null>(() => leerSesionActiva());
   const [empresaId, setEmpresaId] = useState(EMPRESAS_DEMO[0]!.id);
-  const [pestana, setPestana] = useState<Pestana>('diario');
+  const [pestana, setPestana] = useState<Pestana>('plan');
   const [busquedaPlan, setBusquedaPlan] = useState('');
+  const [cuentasPorEmpresa, setCuentasPorEmpresa] =
+    useState<Record<string, CuentaContable[]>>(crearEstadoInicialCuentas);
   const [asientosPorEmpresa, setAsientosPorEmpresa] = useState<Record<string, AsientoUi[]>>(
     crearEstadoInicialAsientos,
   );
   const [loteJsonPorEmpresa, setLoteJsonPorEmpresa] =
     useState<Record<string, string>>(crearEstadoInicialLotes);
+  const [usuariosPorEmpresa, setUsuariosPorEmpresa] = useState<Record<string, UsuarioEmpresaUi[]>>(
+    crearEstadoInicialUsuarios,
+  );
   const [mensaje, setMensaje] = useState<{ tipo: 'ok' | 'error'; texto: string } | null>(null);
+
+  // Estado ABM de Plan de Cuentas
+  const [editandoCuentaId, setEditandoCuentaId] = useState<string | null>(null);
+  const [ctaCodigo, setCtaCodigo] = useState('');
+  const [ctaNombre, setCtaNombre] = useState('');
+  const [ctaNivel, setCtaNivel] = useState(4);
+  const [ctaNaturaleza, setCtaNaturaleza] = useState<NaturalezaCuenta>('activo');
+  const [ctaSaldoNormal, setCtaSaldoNormal] = useState<SaldoNormal>('deudor');
+  const [ctaImputable, setCtaImputable] = useState(true);
+  const [ctaClasificacion, setCtaClasificacion] = useState('activo_corriente_disponibilidades');
+
+  // Estado alta de usuario/rol
+  const [nuevoUsrCorreo, setNuevoUsrCorreo] = useState('');
+  const [nuevoUsrNombre, setNuevoUsrNombre] = useState('');
+  const [nuevoUsrRol, setNuevoUsrRol] = useState<RolEmpresaUi>('contador');
 
   // Formulario rápido de asiento de 2 líneas
   const [fecha, setFecha] = useState('2026-01-18');
@@ -65,14 +124,37 @@ export function App() {
   const [retTipo, setRetTipo] = useState<'bienes' | 'servicios'>('servicios');
   const [retAsume, setRetAsume] = useState(false);
 
+  const cuentasEmpresa = useMemo(
+    () => cuentasPorEmpresa[empresaId] ?? [],
+    [cuentasPorEmpresa, empresaId],
+  );
   const asientos = useMemo(
     () => asientosPorEmpresa[empresaId] ?? [],
     [asientosPorEmpresa, empresaId],
   );
+  const usuariosEmpresa = useMemo(
+    () => usuariosPorEmpresa[empresaId] ?? [],
+    [usuariosPorEmpresa, empresaId],
+  );
   const loteJson = loteJsonPorEmpresa[empresaId] ?? '{}';
   const datosEmpresaActiva = DATOS_POR_EMPRESA_DEMO[empresaId]!;
 
-  const cuentasPorId = useMemo(() => new Map(PLAN_CUENTAS_DEMO.map((c) => [c.id, c])), []);
+  const cuentasPorId = useMemo(
+    () => new Map(cuentasEmpresa.map((c) => [c.id, c])),
+    [cuentasEmpresa],
+  );
+
+  const rolActual: RolEmpresaUi = useMemo(() => {
+    if (!sesion) return 'auditor';
+    const encontrado = usuariosEmpresa.find(
+      (u) => u.correo.toLowerCase() === sesion.correo.toLowerCase() && u.activo,
+    );
+    return encontrado?.rol ?? 'auditor';
+  }, [sesion, usuariosEmpresa]);
+
+  const puedeEditarPlan = rolActual === 'administrador' || rolActual === 'contador';
+  const puedeConfirmar = rolActual === 'administrador' || rolActual === 'contador';
+  const esAdmin = rolActual === 'administrador';
 
   const movimientosConfirmados = useMemo<MovimientoMayor[]>(() => {
     const lista: MovimientoMayor[] = [];
@@ -90,28 +172,26 @@ export function App() {
   }, [asientos]);
 
   const sumasYSaldos = useMemo(
-    () => calcularSumasYSaldos(PLAN_CUENTAS_DEMO, movimientosConfirmados, 'BOB'),
-    [movimientosConfirmados],
+    () => calcularSumasYSaldos(cuentasEmpresa, movimientosConfirmados, 'BOB'),
+    [cuentasEmpresa, movimientosConfirmados],
   );
 
   const estadoResultados = useMemo(
-    () => calcularEstadoResultados(PLAN_CUENTAS_DEMO, movimientosConfirmados, 'BOB'),
-    [movimientosConfirmados],
+    () => calcularEstadoResultados(cuentasEmpresa, movimientosConfirmados, 'BOB'),
+    [cuentasEmpresa, movimientosConfirmados],
   );
 
   const balanceGeneral = useMemo(
-    () => calcularBalanceGeneral(PLAN_CUENTAS_DEMO, movimientosConfirmados, 'BOB'),
-    [movimientosConfirmados],
+    () => calcularBalanceGeneral(cuentasEmpresa, movimientosConfirmados, 'BOB'),
+    [cuentasEmpresa, movimientosConfirmados],
   );
 
-  // Totales tributarios derivados dinámicamente de los asientos confirmados de la empresa activa
   const totalesFiscalesEmpresa = useMemo(() => {
     const filaDf = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '2.1.2.01');
     const filaCf = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '1.1.4.01');
     const filaIt = sumasYSaldos.filas.find((f) => f.cuenta_codigo === '5.3.1.06');
     const debitoFiscal = filaDf?.saldo_acreedor ?? '0.00';
     const creditoFiscal = filaCf?.saldo_deudor ?? '0.00';
-    // Ingresos gravados IT aproximados a partir del IT 3% devengado (o ingresos operativos / 0.87)
     const itDevengado = Number(filaIt?.saldo_deudor ?? '0');
     const ingresosGravadosIt = itDevengado > 0 ? (itDevengado / 0.03).toFixed(2) : '0.00';
     return { debitoFiscal, creditoFiscal, ingresosGravadosIt };
@@ -119,15 +199,167 @@ export function App() {
 
   const cuentasFiltradas = useMemo(() => {
     const q = busquedaPlan.trim().toLowerCase();
-    if (!q) return PLAN_CUENTAS_DEMO;
-    return PLAN_CUENTAS_DEMO.filter(
+    const ordenadas = [...cuentasEmpresa].sort((a, b) => a.codigo.localeCompare(b.codigo));
+    if (!q) return ordenadas;
+    return ordenadas.filter(
       (c) => c.codigo.toLowerCase().includes(q) || c.nombre.toLowerCase().includes(q),
     );
-  }, [busquedaPlan]);
+  }, [busquedaPlan, cuentasEmpresa]);
+
+  // Cierre total del acceso irrestricto: exige autenticación Firebase Auth
+  if (!sesion) {
+    return <Login onAutenticado={(s) => setSesion(s)} />;
+  }
+
+  const empresaActiva = EMPRESAS_DEMO.find((e) => e.id === empresaId) ?? EMPRESAS_DEMO[0]!;
 
   function cambiarEmpresa(nuevoId: string) {
     setEmpresaId(nuevoId);
+    setEditandoCuentaId(null);
     setMensaje(null);
+  }
+
+  function salir() {
+    cerrarSesionLocal();
+    setSesion(null);
+  }
+
+  function limpiarFormularioCuenta() {
+    setEditandoCuentaId(null);
+    setCtaCodigo('');
+    setCtaNombre('');
+    setCtaNivel(4);
+    setCtaNaturaleza('activo');
+    setCtaSaldoNormal('deudor');
+    setCtaImputable(true);
+    setCtaClasificacion('activo_corriente_disponibilidades');
+  }
+
+  function iniciarEdicionCuenta(c: CuentaContable) {
+    setEditandoCuentaId(c.id);
+    setCtaCodigo(c.codigo);
+    setCtaNombre(c.nombre);
+    setCtaNivel(c.nivel);
+    setCtaNaturaleza(c.naturaleza);
+    setCtaSaldoNormal(c.saldo_normal);
+    setCtaImputable(c.imputable);
+    setCtaClasificacion(c.clasificacion_eeff);
+  }
+
+  function guardarCuenta(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!puedeEditarPlan) {
+      setMensaje({ tipo: 'error', texto: 'Tu rol no tiene permiso para modificar el plan.' });
+      return;
+    }
+
+    if (editandoCuentaId) {
+      setCuentasPorEmpresa((prev) => ({
+        ...prev,
+        [empresaId]: (prev[empresaId] ?? []).map((c) =>
+          c.id === editandoCuentaId
+            ? {
+                ...c,
+                nombre: ctaNombre.trim(),
+                naturaleza: ctaNaturaleza,
+                saldo_normal: ctaSaldoNormal,
+                imputable: ctaImputable,
+                clasificacion_eeff: ctaClasificacion.trim(),
+              }
+            : c,
+        ),
+      }));
+      setMensaje({
+        tipo: 'ok',
+        texto: `Cuenta ${ctaCodigo} actualizada en ${empresaActiva.razonSocial}.`,
+      });
+      limpiarFormularioCuenta();
+      return;
+    }
+
+    const codigoLimpio = ctaCodigo.trim();
+    if (cuentasEmpresa.some((c) => c.codigo === codigoLimpio)) {
+      setMensaje({ tipo: 'error', texto: `Ya existe una cuenta con código ${codigoLimpio}.` });
+      return;
+    }
+
+    const nueva: CuentaContable = {
+      id: `c-${empresaId.slice(0, 4)}-${Date.now()}`,
+      codigo: codigoLimpio,
+      nombre: ctaNombre.trim(),
+      nivel: ctaNivel,
+      naturaleza: ctaNaturaleza,
+      saldo_normal: ctaSaldoNormal,
+      imputable: ctaImputable,
+      clasificacion_eeff: ctaClasificacion.trim(),
+      activa: true,
+    };
+
+    setCuentasPorEmpresa((prev) => ({
+      ...prev,
+      [empresaId]: [...(prev[empresaId] ?? []), nueva],
+    }));
+    setMensaje({
+      tipo: 'ok',
+      texto: `Cuenta ${nueva.codigo} creada en ${empresaActiva.razonSocial}.`,
+    });
+    limpiarFormularioCuenta();
+  }
+
+  function eliminarODesactivarCuentaUi(cuenta: CuentaContable) {
+    if (!puedeEditarPlan) return;
+    const tieneMovs = asientos.some((a) => a.lineas.some((l) => l.cuenta_id === cuenta.id));
+    if (tieneMovs) {
+      setCuentasPorEmpresa((prev) => ({
+        ...prev,
+        [empresaId]: (prev[empresaId] ?? []).map((c) =>
+          c.id === cuenta.id ? { ...c, activa: !c.activa } : c,
+        ),
+      }));
+      setMensaje({
+        tipo: 'ok',
+        texto: `La cuenta ${cuenta.codigo} tiene movimientos históricos: se cambió su estado a ${cuenta.activa ? 'inactiva' : 'activa'} (baja lógica).`,
+      });
+      return;
+    }
+
+    setCuentasPorEmpresa((prev) => ({
+      ...prev,
+      [empresaId]: (prev[empresaId] ?? []).filter((c) => c.id !== cuenta.id),
+    }));
+    setMensaje({ tipo: 'ok', texto: `Cuenta ${cuenta.codigo} eliminada (sin movimientos).` });
+  }
+
+  function agregarOActualizarUsuario(ev: React.FormEvent) {
+    ev.preventDefault();
+    if (!esAdmin) return;
+    const correoLimpio = nuevoUsrCorreo.trim().toLowerCase();
+    setUsuariosPorEmpresa((prev) => {
+      const lista = prev[empresaId] ?? [];
+      const existe = lista.some((u) => u.correo.toLowerCase() === correoLimpio);
+      const actualizada = existe
+        ? lista.map((u) =>
+            u.correo.toLowerCase() === correoLimpio
+              ? { ...u, nombre: nuevoUsrNombre.trim() || u.nombre, rol: nuevoUsrRol, activo: true }
+              : u,
+          )
+        : [
+            ...lista,
+            {
+              correo: correoLimpio,
+              nombre: nuevoUsrNombre.trim() || correoLimpio,
+              rol: nuevoUsrRol,
+              activo: true,
+            },
+          ];
+      return { ...prev, [empresaId]: actualizada };
+    });
+    setNuevoUsrCorreo('');
+    setNuevoUsrNombre('');
+    setMensaje({
+      tipo: 'ok',
+      texto: `Rol "${nuevoUsrRol}" asignado a ${correoLimpio} en ${empresaActiva.razonSocial}.`,
+    });
   }
 
   function actualizarAsientosEmpresa(updater: (prev: AsientoUi[]) => AsientoUi[]) {
@@ -139,6 +371,10 @@ export function App() {
 
   function registrarAsientoManual(ev: React.FormEvent) {
     ev.preventDefault();
+    if (!puedeConfirmar) {
+      setMensaje({ tipo: 'error', texto: 'Tu rol no permite confirmar asientos.' });
+      return;
+    }
     const candidato = {
       periodo_id: PERIODO_DEMO.id,
       tipo: 'diario' as const,
@@ -176,6 +412,7 @@ export function App() {
   }
 
   function revertirAsiento(original: AsientoUi) {
+    if (!puedeConfirmar) return;
     const contra = construirContraasiento(
       original,
       PERIODO_DEMO.id,
@@ -199,9 +436,10 @@ export function App() {
   }
 
   function ingerirLote() {
+    if (!puedeConfirmar) return;
     try {
       const parsed: unknown = JSON.parse(loteJson);
-      const resultado = traducirLoteGobernanza(parsed, [PERIODO_DEMO], PLAN_CUENTAS_DEMO);
+      const resultado = traducirLoteGobernanza(parsed, [PERIODO_DEMO], cuentasEmpresa);
       if (resultado.rechazados.length > 0) {
         setMensaje({
           tipo: 'error',
@@ -248,16 +486,14 @@ export function App() {
     }
   }
 
-  const empresaActiva = EMPRESAS_DEMO.find((e) => e.id === empresaId) ?? EMPRESAS_DEMO[0]!;
-
   return (
     <div>
       <header className="app-cabecera">
         <div>
           <h1>Contabilidad Abierta — Bolivia (NIIF / CTNAC)</h1>
           <p>
-            {empresaActiva.razonSocial} · {empresaActiva.rubro} · Período: 2026-01 (Abierto) · NIT{' '}
-            {empresaActiva.nit}
+            {empresaActiva.razonSocial} · NIT {empresaActiva.nit} · Usuario:{' '}
+            <strong>{sesion.correo}</strong> ({rolActual})
           </p>
         </div>
         <div className="app-controles">
@@ -272,19 +508,23 @@ export function App() {
               </option>
             ))}
           </select>
+          <button type="button" className="btn btn-secundario" onClick={salir}>
+            Cerrar sesión
+          </button>
         </div>
       </header>
 
       <nav className="tabs" aria-label="Secciones contables">
         {(
           [
-            ['plan', 'Plan de Cuentas'],
+            ['plan', 'Plan de Cuentas (ABM)'],
             ['diario', 'Libro Diario'],
             ['gobernanza', 'Ingesta Gobernanza'],
             ['sumas', 'Sumas y Saldos'],
             ['eeff', 'Estados Financieros'],
             ['fiscal', 'Fiscal Bolivia (SIAT)'],
             ['avanzado', 'Avanzado (Activos / NC 3)'],
+            ...(esAdmin ? ([['usuarios', 'Usuarios y Roles']] as const) : []),
           ] as const
         ).map(([id, etiqueta]) => (
           <button
@@ -306,113 +546,244 @@ export function App() {
         )}
 
         {pestana === 'plan' && (
-          <section className="tarjeta">
-            <h2>Plan de Cuentas Bolivia — {empresaActiva.razonSocial}</h2>
-            <p style={{ marginTop: 0, color: 'var(--texto-suave)' }}>
-              Muestra de cuentas imputables del catálogo base (219 cuentas completas en PostgreSQL
-              aisladas por <code>empresa_id</code> con RLS).
-            </p>
-            <input
-              className="campo"
-              style={{ maxWidth: 360, marginBottom: '1rem' }}
-              placeholder="Buscar por código o nombre..."
-              value={busquedaPlan}
-              onChange={(e) => setBusquedaPlan(e.target.value)}
-            />
-            <table className="tabla">
-              <thead>
-                <tr>
-                  <th>Código</th>
-                  <th>Cuenta</th>
-                  <th>Naturaleza</th>
-                  <th>Saldo Normal</th>
-                  <th>Clasificación EEFF</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cuentasFiltradas.map((c) => (
-                  <tr key={c.id}>
-                    <td className="mono">{c.codigo}</td>
-                    <td>{c.nombre}</td>
-                    <td>{c.naturaleza}</td>
-                    <td>{c.saldo_normal}</td>
-                    <td className="mono">{c.clasificacion_eeff}</td>
+          <>
+            {puedeEditarPlan && (
+              <section className="tarjeta">
+                <h2>
+                  {editandoCuentaId
+                    ? `Editar cuenta ${ctaCodigo}`
+                    : `Alta de Cuenta — ${empresaActiva.razonSocial}`}
+                </h2>
+                <form onSubmit={guardarCuenta} className="grid-2">
+                  <div>
+                    <label>Código contable</label>
+                    <input
+                      className="campo mono"
+                      placeholder="Ej. 1.1.1.04.01"
+                      value={ctaCodigo}
+                      onChange={(e) => setCtaCodigo(e.target.value)}
+                      disabled={Boolean(editandoCuentaId)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label>Nombre de la cuenta</label>
+                    <input
+                      className="campo"
+                      placeholder="Ej. Banco Nacional de Bolivia Cta. Cte."
+                      value={ctaNombre}
+                      onChange={(e) => setCtaNombre(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label>Naturaleza</label>
+                    <select
+                      className="campo"
+                      value={ctaNaturaleza}
+                      onChange={(e) => setCtaNaturaleza(e.target.value as NaturalezaCuenta)}
+                    >
+                      <option value="activo">activo</option>
+                      <option value="pasivo">pasivo</option>
+                      <option value="patrimonio">patrimonio</option>
+                      <option value="ingreso">ingreso</option>
+                      <option value="costo">costo</option>
+                      <option value="gasto">gasto</option>
+                      <option value="orden_deudora">orden_deudora</option>
+                      <option value="orden_acreedora">orden_acreedora</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Saldo normal / Nivel</label>
+                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+                      <select
+                        className="campo"
+                        value={ctaSaldoNormal}
+                        onChange={(e) => setCtaSaldoNormal(e.target.value as SaldoNormal)}
+                      >
+                        <option value="deudor">deudor</option>
+                        <option value="acreedor">acreedor</option>
+                      </select>
+                      <input
+                        className="campo"
+                        type="number"
+                        min={1}
+                        max={6}
+                        style={{ maxWidth: 90 }}
+                        value={ctaNivel}
+                        disabled={Boolean(editandoCuentaId)}
+                        onChange={(e) => setCtaNivel(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <label>Clasificación EEFF</label>
+                    <input
+                      className="campo mono"
+                      value={ctaClasificacion}
+                      onChange={(e) => setCtaClasificacion(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'flex-end' }}>
+                    <label style={{ display: 'flex', gap: '0.35rem', alignItems: 'center' }}>
+                      <input
+                        type="checkbox"
+                        checked={ctaImputable}
+                        onChange={(e) => setCtaImputable(e.target.checked)}
+                      />
+                      Imputable
+                    </label>
+                    <button type="submit" className="btn">
+                      {editandoCuentaId ? 'Guardar cambios' : 'Crear cuenta'}
+                    </button>
+                    {editandoCuentaId && (
+                      <button
+                        type="button"
+                        className="btn btn-secundario"
+                        onClick={limpiarFormularioCuenta}
+                      >
+                        Cancelar
+                      </button>
+                    )}
+                  </div>
+                </form>
+              </section>
+            )}
+
+            <section className="tarjeta">
+              <h2>Plan de Cuentas Bolivia — {empresaActiva.razonSocial}</h2>
+              <input
+                className="campo"
+                style={{ maxWidth: 360, marginBottom: '1rem' }}
+                placeholder="Buscar por código o nombre..."
+                value={busquedaPlan}
+                onChange={(e) => setBusquedaPlan(e.target.value)}
+              />
+              <table className="tabla">
+                <thead>
+                  <tr>
+                    <th>Código</th>
+                    <th>Cuenta</th>
+                    <th>Naturaleza</th>
+                    <th>Estado</th>
+                    <th>Clasificación EEFF</th>
+                    {puedeEditarPlan && <th>Acciones (ABM)</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
+                </thead>
+                <tbody>
+                  {cuentasFiltradas.map((c) => (
+                    <tr key={c.id}>
+                      <td className="mono">{c.codigo}</td>
+                      <td>{c.nombre}</td>
+                      <td>{c.naturaleza}</td>
+                      <td>
+                        <span className={`badge ${c.activa ? 'badge-ok' : 'badge-alerta'}`}>
+                          {c.activa ? 'activa' : 'inactiva'}
+                        </span>
+                      </td>
+                      <td className="mono">{c.clasificacion_eeff}</td>
+                      {puedeEditarPlan && (
+                        <td style={{ display: 'flex', gap: '0.4rem' }}>
+                          <button
+                            type="button"
+                            className="btn btn-secundario"
+                            onClick={() => iniciarEdicionCuenta(c)}
+                          >
+                            Editar
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secundario"
+                            onClick={() => eliminarODesactivarCuentaUi(c)}
+                          >
+                            {c.activa ? 'Baja' : 'Activar'}
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          </>
         )}
 
         {pestana === 'diario' && (
           <>
-            <section className="tarjeta">
-              <h2>Nuevo Asiento Contable — {empresaActiva.razonSocial}</h2>
-              <form onSubmit={registrarAsientoManual} className="grid-2">
-                <div>
-                  <label>Fecha contable</label>
-                  <input
-                    className="campo"
-                    type="date"
-                    value={fecha}
-                    onChange={(e) => setFecha(e.target.value)}
-                    required
-                  />
-                </div>
-                <div>
-                  <label>Glosa</label>
-                  <input
-                    className="campo"
-                    placeholder="Descripción de la operación"
-                    value={glosa}
-                    onChange={(e) => setGlosa(e.target.value)}
-                    required
-                  />
-                </div>
-                <div>
-                  <label>Cuenta al Debe</label>
-                  <select
-                    className="campo"
-                    value={cuentaDebe}
-                    onChange={(e) => setCuentaDebe(e.target.value)}
-                  >
-                    {PLAN_CUENTAS_DEMO.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.codigo} — {c.nombre}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label>Cuenta al Haber</label>
-                  <select
-                    className="campo"
-                    value={cuentaHaber}
-                    onChange={(e) => setCuentaHaber(e.target.value)}
-                  >
-                    {PLAN_CUENTAS_DEMO.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.codigo} — {c.nombre}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label>Importe (BOB)</label>
-                  <input
-                    className="campo"
-                    value={monto}
-                    onChange={(e) => setMonto(e.target.value)}
-                    required
-                  />
-                </div>
-                <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-                  <button type="submit" className="btn">
-                    Validar y Confirmar Asiento
-                  </button>
-                </div>
-              </form>
-            </section>
+            {puedeConfirmar && (
+              <section className="tarjeta">
+                <h2>Nuevo Asiento Contable — {empresaActiva.razonSocial}</h2>
+                <form onSubmit={registrarAsientoManual} className="grid-2">
+                  <div>
+                    <label>Fecha contable</label>
+                    <input
+                      className="campo"
+                      type="date"
+                      value={fecha}
+                      onChange={(e) => setFecha(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label>Glosa</label>
+                    <input
+                      className="campo"
+                      placeholder="Descripción de la operación"
+                      value={glosa}
+                      onChange={(e) => setGlosa(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div>
+                    <label>Cuenta al Debe</label>
+                    <select
+                      className="campo"
+                      value={cuentaDebe}
+                      onChange={(e) => setCuentaDebe(e.target.value)}
+                    >
+                      {cuentasEmpresa
+                        .filter((c) => c.activa && c.imputable)
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.codigo} — {c.nombre}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label>Cuenta al Haber</label>
+                    <select
+                      className="campo"
+                      value={cuentaHaber}
+                      onChange={(e) => setCuentaHaber(e.target.value)}
+                    >
+                      {cuentasEmpresa
+                        .filter((c) => c.activa && c.imputable)
+                        .map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.codigo} — {c.nombre}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label>Importe (BOB)</label>
+                    <input
+                      className="campo"
+                      value={monto}
+                      onChange={(e) => setMonto(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                    <button type="submit" className="btn">
+                      Validar y Confirmar Asiento
+                    </button>
+                  </div>
+                </form>
+              </section>
+            )}
 
             <section className="tarjeta">
               <h2>Libro Diario Inmutable — {empresaActiva.razonSocial}</h2>
@@ -450,7 +821,7 @@ export function App() {
                         </span>
                       </td>
                       <td>
-                        {a.estado === 'confirmado' && a.tipo !== 'reversion' && (
+                        {puedeConfirmar && a.estado === 'confirmado' && a.tipo !== 'reversion' && (
                           <button
                             type="button"
                             className="btn btn-secundario"
@@ -484,11 +855,13 @@ export function App() {
                 setLoteJsonPorEmpresa((prev) => ({ ...prev, [empresaId]: e.target.value }))
               }
             />
-            <div style={{ marginTop: '0.75rem' }}>
-              <button type="button" className="btn" onClick={ingerirLote}>
-                Ingerir Lote en el Libro Diario
-              </button>
-            </div>
+            {puedeConfirmar && (
+              <div style={{ marginTop: '0.75rem' }}>
+                <button type="button" className="btn" onClick={ingerirLote}>
+                  Ingerir Lote en el Libro Diario
+                </button>
+              </div>
+            )}
           </section>
         )}
 
@@ -820,6 +1193,82 @@ export function App() {
               </div>
             );
           })()}
+
+        {pestana === 'usuarios' && esAdmin && (
+          <>
+            <section className="tarjeta">
+              <h2>Asignar Usuario y Rol — {empresaActiva.razonSocial}</h2>
+              <form onSubmit={agregarOActualizarUsuario} className="grid-2">
+                <div>
+                  <label>Correo invitado</label>
+                  <input
+                    className="campo"
+                    type="email"
+                    placeholder="contador@empresa.bo"
+                    value={nuevoUsrCorreo}
+                    onChange={(e) => setNuevoUsrCorreo(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <label>Nombre completo</label>
+                  <input
+                    className="campo"
+                    placeholder="Nombre del usuario"
+                    value={nuevoUsrNombre}
+                    onChange={(e) => setNuevoUsrNombre(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label>Rol RBAC</label>
+                  <select
+                    className="campo"
+                    value={nuevoUsrRol}
+                    onChange={(e) => setNuevoUsrRol(e.target.value as RolEmpresaUi)}
+                  >
+                    <option value="administrador">administrador (acceso total + usuarios)</option>
+                    <option value="contador">contador (ABM plan, confirmar, cierres)</option>
+                    <option value="auxiliar">auxiliar (borradores y consulta)</option>
+                    <option value="auditor">auditor (solo lectura)</option>
+                  </select>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'flex-end' }}>
+                  <button type="submit" className="btn">
+                    Guardar Membresía
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            <section className="tarjeta">
+              <h2>Usuarios habilitados en {empresaActiva.razonSocial}</h2>
+              <table className="tabla">
+                <thead>
+                  <tr>
+                    <th>Correo</th>
+                    <th>Nombre</th>
+                    <th>Rol</th>
+                    <th>Estado</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {usuariosEmpresa.map((u) => (
+                    <tr key={u.correo}>
+                      <td className="mono">{u.correo}</td>
+                      <td>{u.nombre}</td>
+                      <td>{u.rol}</td>
+                      <td>
+                        <span className={`badge ${u.activo ? 'badge-ok' : 'badge-alerta'}`}>
+                          {u.activo ? 'activo' : 'inactivo'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          </>
+        )}
       </main>
     </div>
   );
