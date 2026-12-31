@@ -2,9 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { calcularBalanceGeneral } from '@ca/nucleo-contable';
 import {
   cerrarSesionLocal,
+  confirmarNuevaContrasena,
   enviarEnlaceContrasena,
+  extraerCodigoOob,
   iniciarSesionConCorreo,
   leerSesionActiva,
+  verificarCodigoRestablecimiento,
 } from './auth-firebase.js';
 import { crearClienteApi } from './cliente-api.js';
 import {
@@ -109,6 +112,43 @@ describe('crearClienteApi', () => {
     await enviarEnlaceContrasena('alberdi.andres@gmail.com', fetchMock);
     cerrarSesionLocal();
     expect(leerSesionActiva()).toBeNull();
+    vi.unstubAllEnvs();
+  });
+
+  it('extrae oobCode tolerando &amp; y completa el flujo de restablecimiento de contraseña', async () => {
+    vi.stubEnv('VITE_FIREBASE_API_KEY', 'clave-publica-prueba');
+    expect(extraerCodigoOob('?mode=resetPassword&amp;oobCode=COD123&amp;lang=es')).toBe('COD123');
+    expect(extraerCodigoOob('?mode=resetPassword')).toBeNull();
+
+    const fetchOk = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ email: 'alberdi.andres@gmail.com' }),
+    })) as unknown as typeof fetch;
+
+    expect(await verificarCodigoRestablecimiento('COD123', fetchOk)).toBe(
+      'alberdi.andres@gmail.com',
+    );
+    expect(await confirmarNuevaContrasena('COD123', 'NuevaClaveSegura123', fetchOk)).toBe(
+      'alberdi.andres@gmail.com',
+    );
+
+    const fetchExpirado = vi.fn(async () => ({
+      ok: false,
+      json: async () => ({ error: { message: 'EXPIRED_OOB_CODE' } }),
+    })) as unknown as typeof fetch;
+    await expect(verificarCodigoRestablecimiento('MALO', fetchExpirado)).rejects.toThrow(/expiró/);
+    await expect(
+      confirmarNuevaContrasena('MALO', 'NuevaClaveSegura123', fetchExpirado),
+    ).rejects.toThrow(/expiró/);
+
+    const fetchInvalido = vi.fn(async () => ({
+      ok: false,
+      json: async () => ({ error: { message: 'INVALID_OOB_CODE' } }),
+    })) as unknown as typeof fetch;
+    await expect(
+      confirmarNuevaContrasena('USADO', 'NuevaClaveSegura123', fetchInvalido),
+    ).rejects.toThrow(/ya fue utilizado/);
+
     vi.unstubAllEnvs();
   });
 });
